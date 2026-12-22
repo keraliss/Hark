@@ -1,0 +1,192 @@
+import AppKit
+import Foundation
+
+/// Which modifier key triggers Dictation mode (hold for phrase, double-tap for continuous, single-tap to stop).
+enum DictationKey: String, CaseIterable, Codable, Sendable {
+  case fn, leftControl, leftOption
+
+  var title: String {
+    switch self {
+    case .fn: "Left fn (Globe)"
+    case .leftControl: "Left Control (⌃)"
+    case .leftOption: "Left Option (⌥)"
+    }
+  }
+
+  var cap: String {
+    switch self {
+    case .fn: "fn"
+    case .leftControl: "left ⌃"
+    case .leftOption: "left ⌥"
+    }
+  }
+
+  var keyCode: UInt16 {
+    switch self {
+    case .fn: 63
+    case .leftControl: 59
+    case .leftOption: 58
+    }
+  }
+
+  var cgFlag: CGEventFlags {
+    switch self {
+    case .fn: .maskSecondaryFn
+    case .leftControl: .maskControl
+    case .leftOption: .maskAlternate
+    }
+  }
+
+  var nsFlag: NSEvent.ModifierFlags {
+    switch self {
+    case .fn: .function
+    case .leftControl: .control
+    case .leftOption: .option
+    }
+  }
+
+  static var saved: DictationKey {
+    get {
+      if let raw = UserDefaults.standard.string(forKey: "dictationKey"),
+        let k = DictationKey(rawValue: raw)
+      {
+        return k
+      }
+      return .fn
+    }
+    set { UserDefaults.standard.set(newValue.rawValue, forKey: "dictationKey") }
+  }
+}
+
+/// A single saved dictation entry so spoken text is NEVER lost.
+struct DictationEntry: Codable, Identifiable, Equatable {
+  let id: UUID
+  let date: Date
+  var text: String
+  let engine: String
+  var pasted: Bool
+  /// Saved audio file path if cloud transcription failed (e.g. HTTP 503), so the user can 1-click Retry without re-recording!
+  var audioFile: String?
+
+  init(
+    id: UUID = UUID(), date: Date = Date(), text: String, engine: String, pasted: Bool = true,
+    audioFile: String? = nil
+  ) {
+    self.id = id
+    self.date = date
+    self.text = text
+    self.engine = engine
+    self.pasted = pasted
+    self.audioFile = audioFile
+  }
+}
+
+/// Persists the last 100 dictations to ~/Library/Application Support/Hark/dictations.json.
+/// Every dictation is saved BEFORE attempting to paste so nothing is ever lost.
+@MainActor final class DictationHistory: ObservableObject {
+  @Published private(set) var entries: [DictationEntry] = []
+  private let fileURL: URL
+  private let audioDir: URL
+  private let maxEntries = 100
+
+  init(fileURL: URL? = nil) {
+    let support = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Application Support/Hark", isDirectory: true)
+    self.fileURL = fileURL ?? support.appendingPathComponent("dictations.json")
+    self.audioDir = self.fileURL.deletingLastPathComponent().appendingPathComponent(
+      "failed-audio", isDirectory: true)
+    load()
+  }
+
+  private func audioURL(_ id: UUID) -> URL {
+    audioDir.appendingPathComponent("\(id.uuidString).m4a")
+  }
+
+  private func removeAudio(_ entry: DictationEntry) {
+    if entry.audioFile != nil { try? FileManager.default.removeItem(at: audioURL(entry.id)) }
+  }
+
+  private func insert(_ entry: DictationEntry) {
+    entries.insert(entry, at: 0)
+    while entries.count > maxEntries { removeAudio(entries.removeLast()) }
+    save()
+  }
+
+  @discardableResult
+  func record(_ text: String, engine: String, pasted: Bool = true) -> DictationEntry {
+    let entry = DictationEntry(text: text, engine: engine, pasted: pasted)
+    insert(entry)
+    return entry
+  }
+
+  /// Saves failed audio (.m4a) to disk so the user can 1-click Retry if Google returns 503/network error.
+  @discardableResult
+  func recordFailed(audioData: Data, error: String, engine: String) -> DictationEntry {
+    let id = UUID()
+    let path = audioURL(id)
+    do {
+      try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+      try audioData.write(to: path, options: .atomic)
+    } catch {
+      return record(
+        "Could not save audio. " + error.localizedDescription, engine: engine, pasted: false)
+    }
+    let entry = DictationEntry(
+      id: id, text: error, engine: engine, pasted: false, audioFile: path.path)
+    insert(entry)
+    return entry
+  }
+
+  func resolveFailed(_ id: UUID, text: String) {
+    guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+    removeAudio(entries[idx])
+    entries[idx].text = text
+    entries[idx].audioFile = nil
+    entries[idx].pasted = false
+    save()
+  }
+
+  func markPasted(_ id: UUID, pasted: Bool) {
+    guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+    entries[idx].pasted = pasted
+    save()
+  }
+
+  func copy(_ entry: DictationEntry) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(entry.text, forType: .string)
+  }
+
+  func delete(_ id: UUID) {
+    if let entry = entries.first(where: { $0.id == id }) { removeAudio(entry) }
+    entries.removeAll { $0.id == id }
+    save()
+  }
+
+  func clear() {
+    entries.forEach(removeAudio)
+    entries.removeAll()
+    save()
+  }
+
+  private func load() {
+    guard let data = try? Data(contentsOf: fileURL),
+      let decoded = try? JSONDecoder().decode([DictationEntry].self, from: data)
+    else { return }
+    // Migrated records can still point at the previous app’s support directory.
+    entries = decoded.map { entry in
+      var local = entry
+      if entry.audioFile != nil { local.audioFile = audioURL(entry.id).path }
+      return local
+    }
+  }
+
+  private func save() {
+    let dir = fileURL.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    if let data = try? JSONEncoder().encode(entries) {
+      try? data.write(to: fileURL, options: .atomic)
+    }
+  }
+}

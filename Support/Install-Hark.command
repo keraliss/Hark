@@ -1,0 +1,63 @@
+#!/bin/zsh
+# Run from Finder or Terminal to install the redesigned Hark build.
+set -e
+cd "${0:A:h}/.."
+source_app="$PWD/.build/Hark.app"
+app=/Applications/Hark.app
+if [[ "$1" != --check || ! -d "$source_app" ]]; then
+    Support/build-app
+    source_app="$PWD/.build/Hark.app"
+fi
+
+verify_hark() {
+    codesign --verify --strict "$1" &&
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist")" == com.keraliss.hark ]] &&
+    cmp "$source_app/Contents/MacOS/Hark" "$1/Contents/MacOS/Hark" &&
+    cmp Support/Hark.icns "$1/Contents/Resources/Hark.icns"
+}
+
+verify_hark "$source_app" || { echo "Hark build or icon verification failed."; exit 1; }
+if [[ "$1" == --check ]]; then
+    echo "Verified $source_app"
+    exit 0
+fi
+if [[ -e "$app" ]]; then
+    [[ ! -L "$app" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == com.keraliss.hark ]] ||
+        { echo "Unexpected app at $app. Installation stopped."; exit 1; }
+fi
+
+stage=$(mktemp -d /Applications/.hark-install.XXXXXX)
+ditto "$source_app" "$stage/Hark.app"
+verify_hark "$stage/Hark.app" || { echo "Copy failed verification."; exit 1; }
+
+running='^/Applications/Hark\.app/Contents/MacOS/(Dive|Hark)( |$)'
+if pgrep -f "$running" >/dev/null; then
+    echo "Closing Hark…"
+    pkill -TERM -f "$running" || true
+    for i in {1..40}; do
+        pgrep -f "$running" >/dev/null || break
+        sleep 0.25
+    done
+    if pgrep -f "$running" >/dev/null; then
+        echo "Quit Hark and run this installer again."
+        exit 1
+    fi
+fi
+
+if [[ -d "$app" ]]; then
+    mv "$app" "$stage/previous.app"
+fi
+if ! mv "$stage/Hark.app" "$app" || ! verify_hark "$app"; then
+    if [[ -d "$stage/previous.app" ]]; then
+        [[ ! -e "$app" ]] || mv "$app" "$stage/failed.app"
+        mv "$stage/previous.app" "$app"
+    fi
+    echo "Could not install Hark. Check $stage."
+    exit 1
+fi
+if [[ -d "$stage/previous.app" ]]; then
+    mv "$stage/previous.app" "$PWD/.build/Hark-backup-${stage:t}.app" || echo "Previous copy saved in $stage"
+fi
+rmdir "$stage" 2>/dev/null || true
+open -n "$app"
+echo "Installed and opened the new Hark in /Applications."

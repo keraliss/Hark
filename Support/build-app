@@ -1,0 +1,15 @@
+#!/bin/zsh
+set -eu
+cd "$(dirname "$0")/.."
+swift build -c release "$@"
+stage=$(mktemp -d .build/package.XXXXXXXX)
+app="$stage/Hark.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp .build/release/Hark "$app/Contents/MacOS/Hark"
+cp Support/Info.plist "$app/Contents/"
+cp Support/Hark.icns Support/LICENSE.* LICENSE NOTICES.md "$app/Contents/Resources/"
+codesign --force --sign "${HARK_SIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app"
+if [[ -e .build/Hark.app ]]; then mv .build/Hark.app "$stage/previous.app"; fi
+mv "$app" .build/Hark.app
+echo "Built .build/Hark.app"

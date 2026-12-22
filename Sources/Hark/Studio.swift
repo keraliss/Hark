@@ -1,0 +1,183 @@
+import AVFoundation
+import AppKit
+import HarkCore
+
+@MainActor final class Studio: ObservableObject {
+  enum Mode { case idle, hold, continuous }
+  @Published private(set) var mode = Mode.idle
+  @Published private(set) var pending = 0
+  @Published var notice = ""
+  @Published var configured = GeminiSpeech.installed
+  @Published var trusted = AXIsProcessTrusted()
+  @Published var mic = AVCaptureDevice.authorizationStatus(for: .audio)
+  @Published var key = DictationKey.saved { didSet { DictationKey.saved = key } }
+  let history: DictationHistory
+  let transcriber = GeminiSpeech()
+  let meter = VoiceMeter()
+  private let recorder = DictationRecorder()
+  private var hide: Task<Void, Never>?
+  private var tail: Task<Void, Never>?
+  private var token = UUID()
+  private var epoch = UUID()
+  private var chain: Task<Void, Never>?
+  private var inserted: UUID?
+  private struct Part {
+    let clip: DictationClip
+    let task: Task<(String?, String?, String), Never>
+  }
+  private var parts: [Part] = []
+  var ready: Bool { configured && trusted && mic == .authorized }
+  var active: Bool { mode != .idle }
+  var busy: Bool { pending > 0 || tail != nil }
+
+  init(history: DictationHistory? = nil) {
+    self.history = history ?? DictationHistory()
+    recorder.onLevel = { [weak self] in self?.meter.record($0) }
+    recorder.onFailure = { [weak self] error in
+      self?.cancel()
+      self?.notify(error)
+    }
+    recorder.onPauseChunk = { [weak self] clip in
+      guard let self, self.active else { return }
+      if self.mode == .continuous {
+        self.queue([self.upload(clip)], continuous: true)
+      } else {
+        self.parts.append(self.upload(clip))
+      }
+    }
+  }
+
+  func notify(_ message: String) {
+    hide?.cancel()
+    notice = message
+    hide = Task { [weak self] in
+      try? await sleepMS(5500)
+      if !Task.isCancelled { self?.notice = "" }
+    }
+  }
+
+  func begin(_ next: Mode) {
+    guard !active else { return }
+    if tail != nil { finishTail() }
+    guard configured else { return notify("Add your Gemini key in Hark settings.") }
+    guard AXIsProcessTrusted() else { return notify("Allow Accessibility in Hark settings.") }
+    notice = ""
+    mode = next
+    token = UUID()
+    let id = token
+    if NSApp.isActive { NSApp.hide(nil) }
+    Task {
+      let ok = await AVCaptureDevice.requestAccess(for: .audio)
+      guard id == token, active else { return }
+      guard ok else {
+        cancel()
+        return notify("Allow microphone access in System Settings.")
+      }
+      do {
+        try recorder.start(continuous: next == .continuous)
+        meter.start()
+      } catch {
+        cancel()
+        notify(error.localizedDescription)
+      }
+    }
+  }
+
+  func stop() {
+    guard active else { return }
+    wasContinuous = mode == .continuous
+    recorder.continuous = false
+    recorder.splitHeld = false
+    let delay = recorder.remainingTailMS
+    mode = .idle
+    tail = Task {
+      try? await sleepMS(delay)
+      if !Task.isCancelled { finishTail() }
+    }
+  }
+
+  private var wasContinuous = false
+  private func finishTail() {
+    tail?.cancel()
+    tail = nil
+    meter.stop()
+    if let last = recorder.finish(), last.hadSpeech { parts.append(upload(last)) }
+    if !parts.isEmpty {
+      queue(parts, continuous: wasContinuous)
+    } else if !wasContinuous {
+      notify("No speech heard")
+    }
+    parts.removeAll()
+    objectWillChange.send()
+  }
+
+  func cancel(all: Bool = true) {
+    if all { epoch = UUID() }
+    tail?.cancel()
+    tail = nil
+    token = UUID()
+    for part in parts { part.task.cancel() }
+    parts.removeAll()
+    recorder.stopAndDiscard()
+    meter.stop()
+    mode = .idle
+    notice = ""
+  }
+
+  private func upload(_ clip: DictationClip) -> Part {
+    let service = GeminiSpeech()
+    service.contextApp = NSWorkspace.shared.frontmostApplication?.localizedName
+    return Part(
+      clip: clip,
+      task: Task {
+        let text = await service.hearAudio(
+          clip.data, mimeType: clip.mimeType, seconds: clip.duration)
+        return (text, service.lastError, service.engineTitle)
+      })
+  }
+
+  private func queue(_ batch: [Part], continuous: Bool) {
+    let prior = chain
+    let session = token
+    let valid = epoch
+    pending += 1
+    chain = Task {
+      defer { pending -= 1 }
+      var results: [(String?, String?, String)] = []
+      for part in batch { results.append(await part.task.value) }
+      await prior?.value
+      guard valid == epoch else { return }
+      guard let text = SpeechTiming.assemble(results.map { $0.0 }) else {
+        for (part, result) in zip(batch, results) {
+          if let words = result.0 {
+            if !words.isEmpty { history.record(words, engine: result.2, pasted: false) }
+          } else {
+            history.recordFailed(
+              audioData: part.clip.data, error: result.1 ?? "Request failed", engine: result.2)
+          }
+        }
+        return notify("Incomplete dictation. Check History to retry.")
+      }
+      guard !text.isEmpty else { return notify("No clear speech heard") }
+      let entry = history.record(text, engine: results[0].2, pasted: false)
+      if NSApp.isActive {
+        history.copy(entry)
+        return notify("Copied. Press ⌘V to paste.")
+      }
+      do {
+        let prefix = continuous && inserted == session ? " " : ""
+        let kept = try await Input.insertText(prefix + text, valid: { self.epoch == valid })
+        guard epoch == valid else { return }
+        if kept {
+          notify("Copied. Press ⌘V to paste.")
+        } else {
+          inserted = session
+          history.markPasted(entry.id, pasted: true)
+        }
+      } catch {
+        history.copy(entry)
+        notify("Copied. Press ⌘V to paste.")
+      }
+    }
+  }
+}
