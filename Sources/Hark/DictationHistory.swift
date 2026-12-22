@@ -85,6 +85,9 @@ struct DictationEntry: Codable, Identifiable, Equatable {
 /// Every dictation is saved BEFORE attempting to paste so nothing is ever lost.
 @MainActor final class DictationHistory: ObservableObject {
   @Published private(set) var entries: [DictationEntry] = []
+  @Published private(set) var storageWarning: String?
+  private var loadFailed = false
+  private var pendingRemoval = Set<UUID>()
   private let fileURL: URL
   private let audioDir: URL
   private let maxEntries = 100
@@ -102,13 +105,13 @@ struct DictationEntry: Codable, Identifiable, Equatable {
     audioDir.appendingPathComponent("\(id.uuidString).m4a")
   }
 
-  private func removeAudio(_ entry: DictationEntry) {
-    if entry.audioFile != nil { try? FileManager.default.removeItem(at: audioURL(entry.id)) }
+  private func scheduleRemoval(_ entry: DictationEntry) {
+    if entry.audioFile != nil { pendingRemoval.insert(entry.id) }
   }
 
   private func insert(_ entry: DictationEntry) {
     entries.insert(entry, at: 0)
-    while entries.count > maxEntries { removeAudio(entries.removeLast()) }
+    while entries.count > maxEntries { scheduleRemoval(entries.removeLast()) }
     save()
   }
 
@@ -139,7 +142,7 @@ struct DictationEntry: Codable, Identifiable, Equatable {
 
   func resolveFailed(_ id: UUID, text: String) {
     guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
-    removeAudio(entries[idx])
+    scheduleRemoval(entries[idx])
     entries[idx].text = text
     entries[idx].audioFile = nil
     entries[idx].pasted = false
@@ -159,21 +162,28 @@ struct DictationEntry: Codable, Identifiable, Equatable {
   }
 
   func delete(_ id: UUID) {
-    if let entry = entries.first(where: { $0.id == id }) { removeAudio(entry) }
+    if let entry = entries.first(where: { $0.id == id }) { scheduleRemoval(entry) }
     entries.removeAll { $0.id == id }
     save()
   }
 
   func clear() {
-    entries.forEach(removeAudio)
+    entries.forEach(scheduleRemoval)
     entries.removeAll()
     save()
   }
 
   private func load() {
-    guard let data = try? Data(contentsOf: fileURL),
-      let decoded = try? JSONDecoder().decode([DictationEntry].self, from: data)
-    else { return }
+    let decoded: [DictationEntry]
+    do {
+      decoded = try JSONDecoder().decode([DictationEntry].self, from: Data(contentsOf: fileURL))
+    } catch CocoaError.fileReadNoSuchFile {
+      return
+    } catch {
+      loadFailed = true
+      storageWarning = "Hark couldn’t read History. New entries are temporary. Copy them before quitting."
+      return
+    }
     // Migrated records can still point at the previous app’s support directory.
     entries = decoded.map { entry in
       var local = entry
@@ -183,10 +193,18 @@ struct DictationEntry: Codable, Identifiable, Equatable {
   }
 
   private func save() {
-    let dir = fileURL.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    if let data = try? JSONEncoder().encode(entries) {
-      try? data.write(to: fileURL, options: .atomic)
+    guard !loadFailed else { return }
+    do {
+      try FileManager.default.createDirectory(
+        at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try JSONEncoder().encode(entries).write(to: fileURL, options: .atomic)
+      storageWarning = nil
+    } catch {
+      storageWarning = "History changes couldn’t be saved. Copy recent dictations before quitting."
+      return
     }
+    // Keep retry audio until its replacement or deletion is committed to disk.
+    for id in pendingRemoval { try? FileManager.default.removeItem(at: audioURL(id)) }
+    pendingRemoval.removeAll()
   }
 }

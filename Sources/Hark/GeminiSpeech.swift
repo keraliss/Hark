@@ -238,16 +238,14 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
 
   /// Pulls the transcript out of the JSON answer. Nil means the answer was not usable. "" means no speech.
   static func transcript(from text: String) -> String? {
-    let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let data = raw.data(using: .utf8),
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    {
-      if (json["speech_detected"] as? Bool) == false { return "" }
-      guard let t = json["transcript"] as? String else { return nil }
-      return junk(t) ? "" : t.trimmingCharacters(in: .whitespacesAndNewlines)
+    struct Transcript: Decodable {
+      let speech_detected: Bool
+      let transcript: String
     }
-    // Not JSON (should not happen with a schema): use it as plain text.
-    return junk(raw) ? "" : raw
+    guard let result = try? JSONDecoder().decode(Transcript.self, from: Data(text.utf8))
+    else { return nil }
+    guard result.speech_detected else { return "" }
+    return junk(result.transcript) ? "" : result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   /// Lone digits or punctuation ("0", ".", "…") are what noise turns into.
@@ -264,7 +262,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   ) async -> String? {
     lastError = nil
     guard let apiKey = Self.geminiKey else {
-      lastError = "Gemini API key is missing. Add it in Listening settings."
+      lastError = "Gemini API key is missing. Add it in Settings."
       return nil
     }
     let payload = AudioPayload(
@@ -340,9 +338,10 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
         if code == 200 {
           guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let candidates = json["candidates"] as? [[String: Any]],
+            candidates.first?["finishReason"] as? String == "STOP",
             let content = candidates.first?["content"] as? [String: Any],
             let parts = content["parts"] as? [[String: Any]],
-            let text = parts.compactMap({ $0["text"] as? String }).first,
+            let text = parts.first(where: { $0["thought"] as? Bool != true })?["text"] as? String,
             let words = transcript(from: text)
           else { return .retry("No usable transcript.") }
           retryAfter[model] = nil
@@ -351,7 +350,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
         let msg = extractErrorMessage(data) ?? ""
         if code == 400, thinking, msg.lowercased().contains("thinking") { continue }
         if code == 401 || code == 403 || (code == 400 && msg.lowercased().contains("api key")) {
-          return .stop("Check the Gemini API key in Listening.")
+          return .stop("Check the Gemini API key in Settings.")
         }
         if code == 404 { retired.insert(model) }
         if code == 429 || code == 503 {

@@ -7,7 +7,7 @@ let package = Package(
     targets: [
         .target(name: "HarkCore"),
         .executableTarget(name: "Hark", dependencies: ["HarkCore"]),
-        .testTarget(name: "HarkCoreTests", dependencies: ["HarkCore"]),
+        .testTarget(name: "HarkCoreTests", dependencies: ["HarkCore", "Hark"]),
     ],
     swiftLanguageModes: [.v5]
 )
