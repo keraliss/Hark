@@ -1,0 +1,160 @@
+import Foundation
+
+protocol LiveSocket: AnyObject, Sendable {
+  func resume()
+  func send(_ message: URLSessionWebSocketTask.Message) async throws
+  func receive() async throws -> URLSessionWebSocketTask.Message
+  func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: LiveSocket {}
+
+/// One manual activity per shortcut hold or continuous dictation segment.
+@MainActor final class GeminiLive {
+  static let model = "gemini-transcribe-live-1"
+  static var enabled: Bool {
+    let defaults = UserDefaults.standard
+    return defaults.object(forKey: "liveTranscription") as? Bool
+      ?? (defaults.object(forKey: "earlyDictation") as? Bool != false
+        && GeminiSpeech.modelOverride.isEmpty && !GeminiSpeech.fastSpeech)
+  }
+
+  static func setup(language: SpeechLanguage, dictionary: String) -> [String: Any] {
+    let codes: [String]
+    switch language {
+    case .english: codes = ["en-US"]
+    case .banglish: codes = ["bn-IN", "en-IN"]
+    case .auto: codes = []
+    }
+    let terms = dictionary.split { $0 == "," || $0 == "\n" }.map { String($0).trimmed }
+      .filter { !$0.isEmpty }.prefix(80)
+    return [
+      "setup": [
+        "model": "models/" + model,
+        "generationConfig": ["responseModalities": ["TEXT"]],
+        "realtimeInputConfig": ["automaticActivityDetection": ["disabled": true]],
+        "inputAudioTranscription": [
+          "mode": "VERBATIM", "languageCodes": codes, "customVocabulary": Array(terms),
+        ] as [String: Any],
+      ] as [String: Any]
+    ]
+  }
+
+  struct Reply: Decodable {
+    struct Ready: Decodable {}
+    struct Content: Decodable {
+      struct Transcript: Decodable { let text: String }
+      let inputTranscription: Transcript?
+      let turnComplete: Bool?
+      let generationComplete: Bool?
+    }
+    let setupComplete: Ready?
+    let serverContent: Content?
+  }
+
+  private let socket: any LiveSocket
+  private let input: AsyncStream<Data>.Continuation
+  private let result: Task<String, Error>
+  private var deadline: Task<Void, Never>?
+
+  convenience init(key: String, probe: Bool = false) {
+    var url = URLComponents(
+      string:
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    )!
+    url.queryItems = [URLQueryItem(name: "key", value: key)]
+    self.init(
+      socket: URLSession.shared.webSocketTask(with: url.url!), probe: probe,
+      dictionary: probe ? "" : GeminiSpeech.vocabulary)
+  }
+
+  init(socket: any LiveSocket, probe: Bool = false, dictionary: String = "") {
+    self.socket = socket
+    let (stream, input) = AsyncStream<Data>.makeStream()
+    self.input = input
+    let config = Self.setup(language: .saved, dictionary: dictionary)
+    let setupTimeout = Task {
+      try? await sleepMS(8000)
+      if !Task.isCancelled { socket.cancel(with: .goingAway, reason: nil) }
+    }
+    result = Task {
+      defer {
+        setupTimeout.cancel()
+        input.finish()
+        socket.cancel(with: .normalClosure, reason: nil)
+      }
+      func send(_ json: [String: Any]) async throws {
+        let bytes = try JSONSerialization.data(withJSONObject: json)
+        try await socket.send(.string(String(decoding: bytes, as: UTF8.self)))
+      }
+      @Sendable func receive() async throws -> Reply {
+        let data: Data
+        switch try await socket.receive() {
+        case .data(let bytes): data = bytes
+        case .string(let string): data = Data(string.utf8)
+        @unknown default: throw HarkError("Unknown Live response")
+        }
+        return try JSONDecoder().decode(Reply.self, from: data)
+      }
+      socket.resume()
+      try await send(config)
+      guard try await receive().setupComplete != nil else { throw HarkError("Live setup failed") }
+      setupTimeout.cancel()
+      if probe { return "Connected to " + Self.model }
+      try await send(["realtimeInput": ["activityStart": [:] as [String: String]]])
+      async let transcript = Self.collect(receive)
+      for await chunk in stream {
+        try Task.checkCancellation()
+        try await send([
+          "realtimeInput": [
+            "audio": [
+              "mimeType": "audio/pcm;rate=16000", "data": chunk.base64EncodedString(),
+            ]
+          ]
+        ])
+      }
+      try await send(["realtimeInput": ["activityEnd": [:] as [String: String]]])
+      return try await transcript
+    }
+  }
+
+  static func collect(_ receive: () async throws -> Reply) async throws -> String {
+    var words = [String]()
+    while true {
+      let reply = try await receive()
+      guard let content = reply.serverContent else { continue }
+      if let text = content.inputTranscription?.text.trimmed, !text.isEmpty { words.append(text) }
+      if content.turnComplete == true || content.generationComplete == true {
+        guard !words.isEmpty else { throw HarkError("No final transcript") }
+        return words.joined(separator: " ")
+      }
+    }
+  }
+
+  private func armTimeout() {
+    deadline?.cancel()
+    deadline = Task { [weak self] in
+      try? await sleepMS(8000)
+      if !Task.isCancelled { self?.cancel() }
+    }
+  }
+
+  func append(_ data: Data) { input.yield(data) }
+  func cancel() {
+    deadline?.cancel()
+    input.finish()
+    socket.cancel(with: .goingAway, reason: nil)
+    result.cancel()
+  }
+
+  func finish() async -> String? {
+    input.finish()
+    armTimeout()
+    defer { deadline?.cancel() }
+    return await withTaskCancellationHandler {
+      try? await result.value
+    } onCancel: {
+      Task { @MainActor in self.cancel() }
+    }
+  }
+}

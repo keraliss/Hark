@@ -76,6 +76,7 @@ struct Workspace: View {
   @State private var result = ""
   @State private var testing = false
   @AppStorage("speechLanguage") var language = SpeechLanguage.banglish.rawValue
+  @AppStorage("liveTranscription") var live = GeminiLive.enabled
   @AppStorage("earlyDictation") var early = true
   @AppStorage("fastSpeech") var fast = false
   @AppStorage("speechVocabulary") var vocabulary = ""
@@ -415,7 +416,13 @@ struct Workspace: View {
         Button(testing ? "Checking…" : "Test") {
           testing = true
           Task {
-            result = await studio.transcriber.testGeminiKey()
+            if live, let key = GeminiSpeech.geminiKey {
+              result =
+                await GeminiLive(key: key, probe: true).finish()
+                ?? "Live unavailable. Check your key, connection and Google AI Studio quota."
+            } else {
+              result = await studio.transcriber.testGeminiKey()
+            }
             testing = false
           }
         }.disabled(!studio.configured || testing)
@@ -430,24 +437,31 @@ struct Workspace: View {
         ForEach(SpeechLanguage.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
       }
       Divider()
-      HStack {
-        Text("Transcribe during pauses")
-        Spacer()
-        Toggle("Transcribe during pauses", isOn: $early).labelsHidden()
+      Toggle("Gemini Transcribe Live 1", isOn: $live).disabled(studio.active || studio.busy)
+      if live {
+        Text(
+          "Streams audio to Google while you speak. Only final text is pasted. History retries use the standard Gemini models."
+        ).font(.callout).foregroundStyle(.secondary)
+      } else {
+        HStack {
+          Text("Transcribe during pauses")
+          Spacer()
+          Toggle("Transcribe during pauses", isOn: $early).labelsHidden()
+        }
+        Text("Send sections before you release the key. This may use more Gemini requests.").font(
+          .callout
+        ).foregroundStyle(.secondary)
+        HStack {
+          Text("Try Flash-Lite first")
+          Spacer()
+          Toggle("Try Flash-Lite first", isOn: $fast).labelsHidden()
+        }
+        Text("Can be faster, but may change spelling in mixed Bengali and English.").font(.callout)
+          .foregroundStyle(.secondary)
+        TextField("Custom model (optional)", text: $model)
+          .textFieldStyle(.plain).padding(10).background(
+            .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
       }
-      Text("Send sections before you release the key. This may use more Gemini requests.").font(
-        .callout
-      ).foregroundStyle(.secondary)
-      HStack {
-        Text("Try Flash-Lite first")
-        Spacer()
-        Toggle("Try Flash-Lite first", isOn: $fast).labelsHidden()
-      }
-      Text("Can be faster, but may change spelling in mixed Bengali and English.").font(.callout)
-        .foregroundStyle(.secondary)
-      TextField("Custom model (optional)", text: $model)
-        .textFieldStyle(.plain).padding(10).background(
-          .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
     }.toggleStyle(.switch).surface()
   }
   func privacy(_ pane: String) {

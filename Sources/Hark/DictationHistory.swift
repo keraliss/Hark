@@ -87,7 +87,7 @@ struct DictationEntry: Codable, Identifiable, Equatable {
   @Published private(set) var entries: [DictationEntry] = []
   @Published private(set) var storageWarning: String?
   private var loadFailed = false
-  private var pendingRemoval = Set<UUID>()
+  private var pendingRemoval = Set<URL>()
   private let fileURL: URL
   private let audioDir: URL
   private let maxEntries = 100
@@ -101,12 +101,14 @@ struct DictationEntry: Codable, Identifiable, Equatable {
     load()
   }
 
-  private func audioURL(_ id: UUID) -> URL {
-    audioDir.appendingPathComponent("\(id.uuidString).m4a")
+  private func audioURL(_ id: UUID, wav: Bool) -> URL {
+    audioDir.appendingPathComponent(id.uuidString).appendingPathExtension(wav ? "wav" : "m4a")
   }
 
   private func scheduleRemoval(_ entry: DictationEntry) {
-    if entry.audioFile != nil { pendingRemoval.insert(entry.id) }
+    if let file = entry.audioFile {
+      pendingRemoval.insert(audioURL(entry.id, wav: file.hasSuffix(".wav")))
+    }
   }
 
   private func insert(_ entry: DictationEntry) {
@@ -122,11 +124,11 @@ struct DictationEntry: Codable, Identifiable, Equatable {
     return entry
   }
 
-  /// Saves failed audio (.m4a) to disk so the user can 1-click Retry if Google returns 503/network error.
+  /// Saves failed audio (.m4a or .wav) to disk so the user can 1-click Retry if Google returns 503/network error.
   @discardableResult
   func recordFailed(audioData: Data, error: String, engine: String) -> DictationEntry {
     let id = UUID()
-    let path = audioURL(id)
+    let path = audioURL(id, wav: audioData.starts(with: "RIFF".utf8))
     do {
       try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
       try audioData.write(to: path, options: .atomic)
@@ -181,13 +183,16 @@ struct DictationEntry: Codable, Identifiable, Equatable {
       return
     } catch {
       loadFailed = true
-      storageWarning = "Hark couldn’t read History. New entries are temporary. Copy them before quitting."
+      storageWarning =
+        "Hark couldn’t read History. New entries are temporary. Copy them before quitting."
       return
     }
     // Migrated records can still point at the previous app’s support directory.
     entries = decoded.map { entry in
       var local = entry
-      if entry.audioFile != nil { local.audioFile = audioURL(entry.id).path }
+      if let file = entry.audioFile {
+        local.audioFile = audioURL(entry.id, wav: file.hasSuffix(".wav")).path
+      }
       return local
     }
   }
@@ -204,7 +209,7 @@ struct DictationEntry: Codable, Identifiable, Equatable {
       return
     }
     // Keep retry audio until its replacement or deletion is committed to disk.
-    for id in pendingRemoval { try? FileManager.default.removeItem(at: audioURL(id)) }
+    for url in pendingRemoval { try? FileManager.default.removeItem(at: url) }
     pendingRemoval.removeAll()
   }
 }

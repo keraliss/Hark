@@ -3,7 +3,7 @@ import Foundation
 import HarkCore
 
 /// Encodes 16 kHz mono Float32 samples into a standard 16-bit PCM WAV for Gemini Audio API.
-private enum WAVEncoder {
+enum WAVEncoder {
   static func peakAmplitude(_ samples: [Float]) -> Float {
     var p: Float = 0
     for s in samples {
@@ -17,8 +17,17 @@ private enum WAVEncoder {
     let peak = peakAmplitude(samples)
     // Gently boost quiet Bluetooth / laptop mic recordings so Gemini hears speech clearly.
     let gain: Float = (peak > 0.001 && peak < 0.35) ? min(10.0, 0.65 / peak) : 1.0
-    let count = samples.count
-    let dataSize = UInt32(count * 2)
+    var pcm = Data(capacity: samples.count * 2)
+    for s in samples {
+      let scaled = s.isFinite ? s * gain : 0
+      var value = Int16((max(-1, min(1, scaled)) * 32767).rounded()).littleEndian
+      withUnsafeBytes(of: &value) { pcm.append(contentsOf: $0) }
+    }
+    return wrap(pcm, sampleRate: sampleRate)
+  }
+
+  static func wrap(_ pcm: Data, sampleRate: UInt32 = 16000) -> Data {
+    let dataSize = UInt32(pcm.count)
     let chunkSize = 36 + dataSize
     var data = Data(capacity: Int(44 + dataSize))
     func append<T: FixedWidthInteger>(_ v: T) {
@@ -38,12 +47,7 @@ private enum WAVEncoder {
     append(UInt16(16))  // bits per sample
     data.append(contentsOf: "data".utf8)
     append(dataSize)
-    for s in samples {
-      let scaled = s.isFinite ? s * gain : 0
-      let clamped = max(-1.0, min(1.0, scaled))
-      let i16 = Int16((clamped * 32767.0).rounded())
-      append(i16)
-    }
+    data.append(pcm)
     return data
   }
 }

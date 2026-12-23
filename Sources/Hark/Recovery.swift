@@ -35,7 +35,9 @@ extension Studio {
       guard let data = try? Data(contentsOf: url), !data.isEmpty else {
         return "Cannot read the saved audio."
       }
-      guard let text = await transcriber.hearAudio(data, mimeType: "audio/mp4"), !text.isEmpty
+      guard
+        let text = await transcriber.hearAudio(
+          data, mimeType: url.pathExtension == "wav" ? "audio/wav" : "audio/mp4"), !text.isEmpty
       else {
         return transcriber.lastError ?? "No clear speech detected."
       }

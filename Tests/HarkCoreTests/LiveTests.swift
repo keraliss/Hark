@@ -1,0 +1,92 @@
+import AVFoundation
+import Foundation
+import Testing
+
+@testable import Hark
+
+private final class FakeSocket: LiveSocket, @unchecked Sendable {
+  private let lock = NSLock()
+  private var messages: [String] = []
+  private let (events, feed) = AsyncStream<String>.makeStream()
+  var sent: [String] { lock.withLock { messages } }
+  func resume() {}
+  func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { feed.finish() }
+  func send(_ message: URLSessionWebSocketTask.Message) async throws {
+    guard case .string(let json) = message else { throw HarkError("Expected JSON") }
+    lock.withLock { messages.append(json) }
+    if json.contains("setup") { feed.yield(#"{"setupComplete":{}}"#) }
+    if json.contains("activityEnd") {
+      feed.yield(#"{"serverContent":{"interimInputTranscription":{"text":"discard"}}}"#)
+      feed.yield(#"{"serverContent":{"inputTranscription":{"text":"আজ"}}}"#)
+      feed.yield(#"{"serverContent":{"inputTranscription":{"text":"meeting আছে।"}}}"#)
+      feed.yield(#"{"serverContent":{"turnComplete":true}}"#)
+    }
+  }
+  func receive() async throws -> URLSessionWebSocketTask.Message {
+    for await event in events { return .data(Data(event.utf8)) }
+    throw CancellationError()
+  }
+}
+
+@MainActor @Test func liveProtocol() async throws {
+  let socket = FakeSocket()
+  let live = GeminiLive(socket: socket)
+  live.append(Data([1, 2]))
+  live.append(Data([3, 4]))
+  let text = await live.finish()
+  #expect(text == "আজ meeting আছে।")
+  let sent = socket.sent
+  try #require(sent.count == 5)
+  #expect(sent[0].contains(GeminiLive.model))
+  #expect(sent[1].contains("activityStart"))
+  #expect(sent[2].contains("AQI="))
+  #expect(sent[3].contains("AwQ="))
+  #expect(sent[4].contains("activityEnd"))
+}
+
+@MainActor @Test func liveProbeAndCancellation() async {
+  let socket = FakeSocket()
+  let check = await GeminiLive(socket: socket, probe: true).finish()
+  #expect(check != nil)
+  #expect(socket.sent.count == 1)
+  let live = GeminiLive(socket: FakeSocket())
+  live.cancel()
+  let text = await live.finish()
+  #expect(text == nil)
+}
+
+@MainActor @Test func liveBilingualSetup() throws {
+  let json = GeminiLive.setup(language: .banglish, dictionary: " Hark, SwiftUI\nCodex")
+  #expect(JSONSerialization.isValidJSONObject(json))
+  let setup = try #require(json["setup"] as? [String: Any])
+  let config = try #require(setup["inputAudioTranscription"] as? [String: Any])
+  #expect(config["languageCodes"] as? [String] == ["bn-IN", "en-IN"])
+  #expect(config["customVocabulary"] as? [String] == ["Hark", "SwiftUI", "Codex"])
+}
+
+@MainActor @Test func livePCMAndRecovery() throws {
+  let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+  let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800))
+  buffer.frameLength = 4800
+  for i in 0..<4800 { buffer.floatChannelData?[0][i] = sin(Float(i) * 0.05) }
+  let converter = try LivePCM(format)
+  var pcm = Data()
+  for _ in 0..<10 { pcm.append(try #require(converter.convert(buffer))) }
+  pcm.append(try #require(converter.convert(nil)))
+  #expect(pcm.count == 32000)
+  #expect(pcm.contains { $0 != 0 })
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let file = dir.appendingPathComponent("dictations.json")
+  let entry = DictationHistory(fileURL: file).recordFailed(
+    audioData: WAVEncoder.wrap(pcm),
+    error: "offline", engine: GeminiLive.model)
+  let history = DictationHistory(fileURL: file)
+  let path = try #require(history.entries.first?.audioFile)
+  #expect(path.hasSuffix(".wav"))
+  let audio = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+  #expect(audio.length == pcm.count / 2)
+  #expect(audio.processingFormat.sampleRate == 16000)
+  history.delete(entry.id)
+  #expect(!FileManager.default.fileExists(atPath: path))
+}

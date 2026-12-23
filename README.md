@@ -14,6 +14,14 @@ In Settings, save a Google AI Studio key and grant microphone and Accessibility 
 
 Once setup is complete, Hark starts in the menu bar without opening a window or showing a Dock icon. Closing the window keeps the floating microphone and dictation shortcuts available. Click the waveform (microphone while recording) in the menu bar to open Hark, start or stop dictation, or choose **Quit Hark** to exit.
 
+## Gemini Transcribe Live 1
+
+Live streams 16 kHz mono audio while you speak. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
+
+Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Retry explicitly sends them through the standard Gemini models.
+
+Google applies [project quotas](https://aistudio.google.com/docs/rate-limits) and may charge billed projects. Avoid sensitive, personal or confidential audio on the [unpaid service](https://ai.google.dev/gemini-api/terms).
+
 ## Dictate
 
 * Focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.
@@ -22,6 +30,6 @@ Once setup is complete, Hark starts in the menu bar without opening a window or 
 
 ## Data
 
-Google Gemini receives dictation audio, language instructions, spelling hints and the foreground app name. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
+Google Gemini receives dictation audio, language instructions, spelling hints and, for standard dictation, the foreground app name. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
 
 The key, history of 100 entries and failed recordings are stored in ~/Library/Application Support/Hark. Hark uses the clipboard for paste. Text stays on the clipboard if Hark cannot identify a text field. Removing failed entries deletes the associated audio. See LICENSE and NOTICES.md for attribution.
