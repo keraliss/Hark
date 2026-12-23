@@ -10,6 +10,7 @@ import SwiftUI
   var expanded = false
   var icon: NSStatusItem!
   var shortcut = VoiceShortcut()
+  private var releaseWatch: Timer?
   private var monitors: [Any] = []
   private var nextTapAttempt = 0.0
   var tap: CFMachPort?
@@ -54,8 +55,9 @@ import SwiftUI
       .target = self
     tray.addItem(.separator())
     tray.addItem(
-      withTitle: "Quit Hark", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-      .target = NSApp
+      withTitle: "Quit Hark", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+    )
+    .target = NSApp
     icon.menu = tray
     panel = VoicePanel()
     window = NSWindow(
@@ -180,19 +182,33 @@ import SwiftUI
       tap = nil
     }
     if let tap, !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
-    if shortcut.isPressed
-      && shortcut.recoverRelease(
-        physicallyDown: CGEventSource.flagsState(.hidSystemState).contains(studio.key.cgFlag))
-        == .cancelTap
-    {
-      if studio.mode == .hold { studio.stop() }
-    }
     if !panel.isVisible || !NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) {
       place()
     }
   }
   func edge(_ down: Bool, _ time: Double) {
-    switch shortcut.update(down: down, at: time, active: studio.mode == .continuous) {
+    handle(shortcut.update(down: down, at: time, active: studio.mode == .continuous))
+    guard shortcut.isPressed, releaseWatch == nil else { return }
+    // macOS may swallow a Globe release. Sample only during a press, before the next tap.
+    let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let down = CGEventSource.flagsState(.hidSystemState).contains(self.studio.key.cgFlag)
+        self.handle(
+          self.shortcut.recoverRelease(
+            physicallyDown: down, at: ProcessInfo.processInfo.systemUptime))
+      }
+    }
+    releaseWatch = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  private func handle(_ action: VoiceShortcut.Action?) {
+    if !shortcut.isPressed {
+      releaseWatch?.invalidate()
+      releaseWatch = nil
+    }
+    switch action {
     case .begin: studio.begin(.hold)
     case .cancelTap: if studio.mode == .hold { studio.cancel(all: false) }
     case .finish, .disable: studio.stop()

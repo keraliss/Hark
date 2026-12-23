@@ -20,6 +20,10 @@ Live streams 16 kHz mono audio while you speak. In Settings, enable **Gemini Tra
 
 Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Retry explicitly sends them through the standard Gemini models.
 
+Home estimates Live audio input at 25 tokens per second sent from this Mac. The bar compares the last 60 seconds with the published free tier of 50,000 input tokens per minute. Latest groups pauses in one dictation. Today resets at local midnight. Neither includes vocabulary overhead, standard retries or other clients. Google’s last reported input count, when available, is shown separately. Use Project limits for your actual tier.
+
+Bengali + English restores common English technical terms locally after Live transcription. Add a Bengali spelling to Dictionary to keep it unchanged.
+
 Google applies [project quotas](https://aistudio.google.com/docs/rate-limits) and may charge billed projects. Avoid sensitive, personal or confidential audio on the [unpaid service](https://ai.google.dev/gemini-api/terms).
 
 ## Dictate

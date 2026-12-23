@@ -7,27 +7,27 @@ public struct VoiceShortcut {
   private var tapped: TimeInterval?
   private var consumed = false
 
-  private var missed = 0
+  private var firstMissing: TimeInterval?
   public var isPressed: Bool { pressed != nil }
 
   public init() {}
 
   /// A lost modifier release must not leave every future down edge looking like a repeat.
-  /// Cancel the uncertain hold instead of executing an unintended command.
-  public mutating func recoverRelease(physicallyDown: Bool) -> Action? {
+  /// Use the first missing sample as the release time so a quick tap still counts.
+  public mutating func recoverRelease(physicallyDown: Bool, at time: TimeInterval) -> Action? {
     guard isPressed, !physicallyDown else {
-      missed = 0
+      firstMissing = nil
       return nil
     }
-    missed += 1
-    guard missed >= 2 else { return nil }
-    let action: Action? = consumed ? nil : .cancelTap
-    self = VoiceShortcut()
-    return action
+    guard let firstMissing else {
+      self.firstMissing = time
+      return nil
+    }
+    return update(down: false, at: firstMissing, active: false)
   }
 
   public mutating func update(down: Bool, at time: TimeInterval, active: Bool) -> Action? {
-    missed = 0
+    firstMissing = nil
     if down {
       guard pressed == nil else { return nil }
       pressed = time
@@ -36,7 +36,7 @@ public struct VoiceShortcut {
         consumed = true
         return .disable
       }
-      if let tapped, (0...0.48).contains(time - tapped) {
+      if let tapped, (0...0.60).contains(time - tapped) {
         consumed = true
         return .enable
       }
@@ -48,7 +48,7 @@ public struct VoiceShortcut {
       consumed = false
       return nil
     }
-    if time - start < 0.28 {
+    if time - start < 0.35 {
       tapped = time
       return .cancelTap
     }

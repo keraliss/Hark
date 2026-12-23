@@ -48,6 +48,8 @@ extension URLSessionWebSocketTask: LiveSocket {}
       let turnComplete: Bool?
       let generationComplete: Bool?
     }
+    struct Usage: Decodable { let promptTokenCount: Int? }
+    let usageMetadata: Usage?
     let setupComplete: Ready?
     let serverContent: Content?
   }
@@ -57,7 +59,7 @@ extension URLSessionWebSocketTask: LiveSocket {}
   private let result: Task<String, Error>
   private var deadline: Task<Void, Never>?
 
-  convenience init(key: String, probe: Bool = false) {
+  convenience init(key: String, probe: Bool = false, started: Date = Date()) {
     var url = URLComponents(
       string:
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -65,20 +67,26 @@ extension URLSessionWebSocketTask: LiveSocket {}
     url.queryItems = [URLQueryItem(name: "key", value: key)]
     self.init(
       socket: URLSession.shared.webSocketTask(with: url.url!), probe: probe,
+      started: started, usage: probe ? nil : .shared,
       dictionary: probe ? "" : GeminiSpeech.vocabulary)
   }
 
-  init(socket: any LiveSocket, probe: Bool = false, dictionary: String = "") {
+  init(
+    socket: any LiveSocket, probe: Bool = false, started: Date = Date(), usage: UsageStore? = nil,
+    dictionary: String = ""
+  ) {
     self.socket = socket
     let (stream, input) = AsyncStream<Data>.makeStream()
     self.input = input
-    let config = Self.setup(language: .saved, dictionary: dictionary)
+    let language = SpeechLanguage.saved
+    let config = Self.setup(language: language, dictionary: dictionary)
     let setupTimeout = Task {
       try? await sleepMS(8000)
       if !Task.isCancelled { socket.cancel(with: .goingAway, reason: nil) }
     }
     result = Task {
       defer {
+        usage?.save()
         setupTimeout.cancel()
         input.finish()
         socket.cancel(with: .normalClosure, reason: nil)
@@ -102,7 +110,7 @@ extension URLSessionWebSocketTask: LiveSocket {}
       setupTimeout.cancel()
       if probe { return "Connected to " + Self.model }
       try await send(["realtimeInput": ["activityStart": [:] as [String: String]]])
-      async let transcript = Self.collect(receive)
+      async let transcript = Self.collect(receive, usage: usage)
       for await chunk in stream {
         try Task.checkCancellation()
         try await send([
@@ -112,16 +120,21 @@ extension URLSessionWebSocketTask: LiveSocket {}
             ]
           ]
         ])
+        usage?.sent(chunk.count, started: started)
       }
       try await send(["realtimeInput": ["activityEnd": [:] as [String: String]]])
-      return try await transcript
+      let text = try await transcript
+      return language == .banglish ? MixedScript.restore(text, dictionary: dictionary) : text
     }
   }
 
-  static func collect(_ receive: () async throws -> Reply) async throws -> String {
+  static func collect(_ receive: () async throws -> Reply, usage: UsageStore?) async throws
+    -> String
+  {
     var words = [String]()
     while true {
       let reply = try await receive()
+      if let prompt = reply.usageMetadata?.promptTokenCount { usage?.save(prompt: prompt) }
       guard let content = reply.serverContent else { continue }
       if let text = content.inputTranscription?.text.trimmed, !text.isEmpty { words.append(text) }
       if content.turnComplete == true || content.generationComplete == true {

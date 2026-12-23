@@ -75,6 +75,7 @@ final class LivePCM {
   private var quiet = 0.0
   private var elapsed = 0.0
   private var running = false
+  private let started = Date()
   private let key: String
   var continuous: Bool
   var onLevel: (Float) -> Void = { _ in }
@@ -141,8 +142,8 @@ final class LivePCM {
     pcm.append(data)
     if let session {
       session.append(data)
-    } else if voiced >= 0.16 && (elapsed >= 0.30 || !running) {
-      session = GeminiLive(key: key)
+    } else if voiced >= 0.16 && (elapsed >= 0.35 || !running) {
+      session = GeminiLive(key: key, started: started)
       for offset in stride(from: 0, to: pcm.count, by: 3200) {
         session?.append(pcm.subdata(in: offset..<min(offset + 3200, pcm.count)))
       }

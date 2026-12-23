@@ -210,6 +210,7 @@ struct Workspace: View {
       }.padding(26)
     }.frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 21))
       .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(.white.opacity(0.11)))
+    if live { LiveUsageMeter() }
     HStack(spacing: 18) {
       hint("Hold", "Release to type", "mic")
       Divider().frame(height: 34)

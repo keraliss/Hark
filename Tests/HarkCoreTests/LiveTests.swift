@@ -90,3 +90,30 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   history.delete(entry.id)
   #expect(!FileManager.default.fileExists(atPath: path))
 }
+
+@Test func mixedScriptKeepsBengaliGrammar() {
+  let phrase = "আজ ডাবল ট্যাপ করলে ডিক্টেশনটা চালু হয়। ট্রান্সক্রিপশন স্পিড আর রেট লিমিট, ফাইলে মিটিংগুলো।"
+  #expect(
+    MixedScript.restore(phrase, dictionary: "")
+      == "আজ double tap করলে dictation-টা চালু হয়। transcription speed আর rate limit, file-এ meeting-গুলো।"
+  )
+  #expect(
+    MixedScript.restore("🎙️ কোডের মধ্যে কোডিং, অ্যাপটা, বার, হার।", dictionary: "অ্যাপ")
+      == "🎙️ code-এর মধ্যে কোডিং, অ্যাপটা, বার, হার।")
+}
+
+@Test func liveMeterRollsAcrossLocalMidnight() throws {
+  let start = Calendar.current.startOfDay(for: Date())
+  var usage = LiveUsage()
+  usage.record(
+    bytes: 32000, at: start.addingTimeInterval(-1), started: start.addingTimeInterval(-2))
+  usage.record(bytes: 16000, at: start, started: start)
+  usage.record(bytes: 16000, at: start, started: start)
+  let restored = try JSONDecoder().decode(LiveUsage.self, from: JSONEncoder().encode(usage))
+  #expect(restored.latest == 25)
+  #expect(restored.minute(at: start) == 50)
+  #expect(restored.today(at: start) == 25)
+  #expect(restored.minute(at: start.addingTimeInterval(59)) == 25)
+  #expect(restored.minute(at: start.addingTimeInterval(60)) == 0)
+  #expect(restored.today(at: start.addingTimeInterval(90000)) == 0)
+}
