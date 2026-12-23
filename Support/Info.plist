@@ -8,6 +8,7 @@
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.7.0</string>
   <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIconFile</key><string>Hark</string>
   <key>NSMicrophoneUsageDescription</key><string>Hark captures speech for dictation and sends it to Google Gemini for transcription.</string>
