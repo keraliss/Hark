@@ -47,6 +47,7 @@ import SwiftUI
     }
     NSApp.mainMenu = menu
     icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    icon.button?.toolTip = "Hark"
     let tray = NSMenu()
     tray.addItem(withTitle: "Open Hark", action: #selector(open), keyEquivalent: "").target = self
     tray.addItem(withTitle: "Start dictation", action: #selector(toggle), keyEquivalent: "")
@@ -54,6 +55,7 @@ import SwiftUI
     tray.addItem(.separator())
     tray.addItem(
       withTitle: "Quit Hark", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+      .target = NSApp
     icon.menu = tray
     panel = VoicePanel()
     window = NSWindow(
@@ -93,7 +95,11 @@ import SwiftUI
     }
     check()
     place()
-    open()
+    if !studio.ready { open() }
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -105,6 +111,7 @@ import SwiftUI
   @objc func open() {
     NSApp.unhide(nil)
     NSApp.activate()
+    if window.isMiniaturized { window.deminiaturize(nil) }
     window.makeKeyAndOrderFront(nil)
   }
   @objc func toggle() {
@@ -265,5 +272,5 @@ if CommandLine.arguments.contains("--preview") {
 }
 let delegate = MainActor.assumeIsolated { App() }
 application.delegate = delegate
-application.setActivationPolicy(.regular)
+application.setActivationPolicy(.accessory)
 application.run()

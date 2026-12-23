@@ -12,6 +12,8 @@ With the Swift 6.2 or newer toolchain installed, run these commands from this di
 
 In Settings, save a Google AI Studio key and grant microphone and Accessibility access. macOS may ask for permissions again after a rebuild. This version shares its bundle identifier, history and key with the previous Hark. Quit it before running this app.
 
+Once setup is complete, Hark starts in the menu bar without opening a window or showing a Dock icon. Closing the window keeps the floating microphone and dictation shortcuts available. Click the waveform (microphone while recording) in the menu bar to open Hark, start or stop dictation, or choose **Quit Hark** to exit.
+
 ## Dictate
 
 * Focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.
