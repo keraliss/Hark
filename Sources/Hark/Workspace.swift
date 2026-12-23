@@ -146,6 +146,9 @@ struct Workspace: View {
               }.buttonStyle(.plain)
             }
           }
+          if let warning = history.storageWarning {
+            Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+          }
           switch page {
           case .home: home
           case .history: archive

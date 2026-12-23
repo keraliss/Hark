@@ -1,6 +1,10 @@
 #!/bin/zsh
 # Run from Finder or Terminal to install the redesigned Hark build.
 set -e
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --check ) ]]; then
+    echo "Usage: Install-Hark.command [--check]" >&2
+    exit 2
+fi
 cd "${0:A:h}/.."
 source_app="$PWD/.build/Hark.app"
 app=/Applications/Hark.app
@@ -12,6 +16,7 @@ fi
 verify_hark() {
     codesign --verify --strict "$1" &&
     [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist")" == com.keraliss.hark ]] &&
+    cmp Support/Info.plist "$1/Contents/Info.plist" &&
     cmp "$source_app/Contents/MacOS/Hark" "$1/Contents/MacOS/Hark" &&
     cmp Support/Hark.icns "$1/Contents/Resources/Hark.icns"
 }
@@ -31,14 +36,24 @@ ditto "$source_app" "$stage/Hark.app"
 verify_hark "$stage/Hark.app" || { echo "Copy failed verification."; exit 1; }
 
 running='^/Applications/Hark\.app/Contents/MacOS/(Dive|Hark)( |$)'
-if pgrep -f "$running" >/dev/null; then
+hark_running() {
+    local result=0
+    pgrep -f "$running" >/dev/null || result=$?
+    case "$result" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) echo "Could not check whether Hark is running. Installation stopped." >&2
+           exit 1 ;;
+    esac
+}
+if hark_running; then
     echo "Closing Hark…"
     pkill -TERM -f "$running" || true
     for i in {1..40}; do
-        pgrep -f "$running" >/dev/null || break
+        hark_running || break
         sleep 0.25
     done
-    if pgrep -f "$running" >/dev/null; then
+    if hark_running; then
         echo "Quit Hark and run this installer again."
         exit 1
     fi
