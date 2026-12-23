@@ -7,36 +7,45 @@ public struct VoiceShortcut {
   private var tapped: TimeInterval?
   private var consumed = false
 
-  private var missed = 0
+  private var observedDown = false
+  private var firstMissing: TimeInterval?
   public var isPressed: Bool { pressed != nil }
 
   public init() {}
 
   /// A lost modifier release must not leave every future down edge looking like a repeat.
-  /// Cancel the uncertain hold instead of executing an unintended command.
-  public mutating func recoverRelease(physicallyDown: Bool) -> Action? {
-    guard isPressed, !physicallyDown else {
-      missed = 0
+  /// Use the first missing sample as the release time so a quick tap still counts.
+  public mutating func recoverRelease(
+    physicallyDown: Bool, at time: TimeInterval,
+    requireObservedDown: Bool = false
+  ) -> Action? {
+    // A filtered Globe event can be absent from HID flags throughout the hold.
+    // Only infer its release after seeing a positive sample for this press.
+    guard let pressed else { return nil }
+    if physicallyDown { observedDown = true }
+    if physicallyDown || (requireObservedDown && !observedDown && time - pressed < 600) {
+      firstMissing = nil
       return nil
     }
-    missed += 1
-    guard missed >= 2 else { return nil }
-    let action: Action? = consumed ? nil : .cancelTap
-    self = VoiceShortcut()
-    return action
+    guard let firstMissing else {
+      self.firstMissing = time
+      return nil
+    }
+    return update(down: false, at: firstMissing, active: false)
   }
 
   public mutating func update(down: Bool, at time: TimeInterval, active: Bool) -> Action? {
-    missed = 0
+    firstMissing = nil
     if down {
       guard pressed == nil else { return nil }
+      observedDown = false
       pressed = time
       defer { tapped = nil }
       if active {
         consumed = true
         return .disable
       }
-      if let tapped, (0...0.48).contains(time - tapped) {
+      if let tapped, (0...0.60).contains(time - tapped) {
         consumed = true
         return .enable
       }
@@ -48,7 +57,7 @@ public struct VoiceShortcut {
       consumed = false
       return nil
     }
-    if time - start < 0.28 {
+    if time - start < 0.35 {
       tapped = time
       return .cancelTap
     }

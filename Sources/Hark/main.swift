@@ -10,6 +10,7 @@ import SwiftUI
   var expanded = false
   var icon: NSStatusItem!
   var shortcut = VoiceShortcut()
+  private var releaseWatch: Timer?
   private var monitors: [Any] = []
   private var nextTapAttempt = 0.0
   var tap: CFMachPort?
@@ -54,8 +55,9 @@ import SwiftUI
       .target = self
     tray.addItem(.separator())
     tray.addItem(
-      withTitle: "Quit Hark", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-      .target = NSApp
+      withTitle: "Quit Hark", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+    )
+    .target = NSApp
     icon.menu = tray
     panel = VoicePanel()
     window = NSWindow(
@@ -93,9 +95,19 @@ import SwiftUI
         self?.place()
       }.store(in: &bag)
     }
+    QuotaPause.shared.$paused.dropFirst().receive(on: DispatchQueue.main).sink {
+      [weak self] paused in
+      guard let self else { return }
+      if paused {
+        self.studio.pauseForQuota()
+        self.open()
+      } else {
+        self.studio.notice = ""
+      }
+    }.store(in: &bag)
     check()
     place()
-    if !studio.ready { open() }
+    if !studio.ready || QuotaPause.shared.paused { open() }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -115,12 +127,18 @@ import SwiftUI
     window.makeKeyAndOrderFront(nil)
   }
   @objc func toggle() {
+    if QuotaPause.shared.paused {
+      open()
+      return
+    }
     if studio.active { studio.stop() } else { studio.begin(.continuous) }
   }
   func place() {
     icon.button?.image = NSImage(
       systemSymbolName: studio.active ? "mic.fill" : "waveform", accessibilityDescription: "Hark")
-    icon.menu?.item(at: 1)?.title = studio.active ? "Stop dictation" : "Start dictation"
+    icon.menu?.item(at: 1)?.title =
+      QuotaPause.shared.paused
+      ? "Review Google limits…" : studio.active ? "Stop dictation" : "Start dictation"
     guard
       let area =
         (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?
@@ -180,19 +198,37 @@ import SwiftUI
       tap = nil
     }
     if let tap, !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
-    if shortcut.isPressed
-      && shortcut.recoverRelease(
-        physicallyDown: CGEventSource.flagsState(.hidSystemState).contains(studio.key.cgFlag))
-        == .cancelTap
-    {
-      if studio.mode == .hold { studio.stop() }
-    }
     if !panel.isVisible || !NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) {
       place()
     }
   }
   func edge(_ down: Bool, _ time: Double) {
-    switch shortcut.update(down: down, at: time, active: studio.mode == .continuous) {
+    handle(shortcut.update(down: down, at: time, active: studio.mode == .continuous))
+    guard shortcut.isPressed, releaseWatch == nil else { return }
+    // macOS may swallow a Globe release. Sample only during a press, before the next tap.
+    let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let key = self.studio.key
+        let down =
+          CGEventSource.flagsState(.hidSystemState).contains(key.cgFlag)
+          || CGEventSource.keyState(.hidSystemState, key: key.keyCode)
+        self.handle(
+          self.shortcut.recoverRelease(
+            physicallyDown: down, at: ProcessInfo.processInfo.systemUptime,
+            requireObservedDown: self.studio.key == .fn))
+      }
+    }
+    releaseWatch = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  private func handle(_ action: VoiceShortcut.Action?) {
+    if !shortcut.isPressed {
+      releaseWatch?.invalidate()
+      releaseWatch = nil
+    }
+    switch action {
     case .begin: studio.begin(.hold)
     case .cancelTap: if studio.mode == .hold { studio.cancel(all: false) }
     case .finish, .disable: studio.stop()

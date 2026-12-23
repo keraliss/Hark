@@ -14,6 +14,8 @@ import HarkCore
   let history: DictationHistory
   let transcriber = GeminiSpeech()
   let meter = VoiceMeter()
+  private var live: LiveRecorder?
+  private var inFlight: [UUID: [Part]] = [:]
   private let recorder = DictationRecorder()
   private var hide: Task<Void, Never>?
   private var tail: Task<Void, Never>?
@@ -59,14 +61,15 @@ import HarkCore
   func begin(_ next: Mode) {
     guard !active else { return }
     if tail != nil { finishTail() }
+    guard !QuotaPause.shared.paused else { return notify(QuotaPause.message) }
     guard configured else { return notify("Add your Gemini key in Hark settings.") }
     guard AXIsProcessTrusted() else { return notify("Allow Accessibility in Hark settings.") }
     notice = ""
     mode = next
     token = UUID()
     let id = token
-    if NSApp.isActive { NSApp.hide(nil) }
-    Task {
+    Task { [self] in
+      if NSApp.isActive { NSApp.hide(nil) }
       let ok = await AVCaptureDevice.requestAccess(for: .audio)
       guard id == token, active else { return }
       guard ok else {
@@ -74,7 +77,47 @@ import HarkCore
         return notify("Allow microphone access in System Settings.")
       }
       do {
-        try recorder.start(continuous: next == .continuous)
+        if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
+          let capture = LiveRecorder(key: key, continuous: next == .continuous)
+          capture.onLevel = recorder.onLevel
+          capture.onFailure = { [weak self, weak capture] reason in
+            guard let self, let capture, self.live === capture, self.active else { return }
+            // No more samples can arrive. Preserve any pending speech without a fake tail.
+            self.stop(interrupted: true)
+            self.notify(
+              self.key.conflictsWithDictation
+                ? "Mic interrupted. Change the macOS double-Fn shortcut in Keyboard settings."
+                : reason)
+          }
+          capture.onSegment = { [weak self] clip, session in
+            guard let self else {
+              session.cancel()
+              return
+            }
+            let part = Part(
+              clip: clip,
+              task: Task {
+                let text = await session.finish()
+                return (
+                  text,
+                  text == nil
+                    ? (QuotaPause.shared.paused
+                      ? QuotaPause.message
+                      : "Live transcription failed. Retry with standard Gemini.") : nil,
+                  GeminiLive.model
+                )
+              })
+            if self.mode == .continuous {
+              self.queue([part], continuous: true)
+            } else {
+              self.parts.append(part)
+            }
+          }
+          try capture.start()
+          live = capture
+        } else {
+          try recorder.start(continuous: next == .continuous)
+        }
         meter.start()
       } catch {
         cancel()
@@ -83,13 +126,25 @@ import HarkCore
     }
   }
 
-  func stop() {
+  func pauseForQuota() {
+    if active { stop(interrupted: true) } else if tail != nil { finishTail() }
+    notify(QuotaPause.message)
+  }
+
+  func stop() { stop(interrupted: false) }
+
+  private func stop(interrupted: Bool) {
     guard active else { return }
     wasContinuous = mode == .continuous
     recorder.continuous = false
     recorder.splitHeld = false
-    let delay = recorder.remainingTailMS
+    live?.prepareToStop()
+    let delay = live?.tailMS ?? recorder.remainingTailMS
     mode = .idle
+    if interrupted {
+      finishTail()
+      return
+    }
     tail = Task {
       try? await sleepMS(delay)
       if !Task.isCancelled { finishTail() }
@@ -101,6 +156,8 @@ import HarkCore
     tail?.cancel()
     tail = nil
     meter.stop()
+    live?.stop(discard: false)
+    live = nil
     if let last = recorder.finish(), last.hadSpeech { parts.append(upload(last)) }
     if !parts.isEmpty {
       queue(parts, continuous: wasContinuous)
@@ -112,7 +169,12 @@ import HarkCore
   }
 
   func cancel(all: Bool = true) {
-    if all { epoch = UUID() }
+    if all {
+      epoch = UUID()
+      for batch in inFlight.values { for part in batch { part.task.cancel() } }
+    }
+    live?.stop(discard: true)
+    live = nil
     tail?.cancel()
     tail = nil
     token = UUID()
@@ -140,9 +202,14 @@ import HarkCore
     let prior = chain
     let session = token
     let valid = epoch
+    let batchID = UUID()
+    inFlight[batchID] = batch
     pending += 1
     chain = Task {
-      defer { pending -= 1 }
+      defer {
+        inFlight[batchID] = nil
+        pending -= 1
+      }
       var results: [(String?, String?, String)] = []
       for part in batch { results.append(await part.task.value) }
       await prior?.value
@@ -156,7 +223,9 @@ import HarkCore
               audioData: part.clip.data, error: result.1 ?? "Request failed", engine: result.2)
           }
         }
-        return notify("Incomplete dictation. Check History to retry.")
+        return notify(
+          QuotaPause.shared.paused
+            ? QuotaPause.message : "Incomplete dictation. Check History to retry.")
       }
       guard !text.isEmpty else { return notify("No clear speech heard") }
       let entry = history.record(text, engine: results[0].2, pasted: false)
