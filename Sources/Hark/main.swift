@@ -242,31 +242,37 @@ import SwiftUI
   }
   func installTap() {
     let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
-    tap = CGEvent.tapCreate(
-      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-      eventsOfInterest: CGEventMask(mask),
-      callback: { _, type, event, ref in
-        guard let ref else { return Unmanaged.passUnretained(event) }
-        let app = Unmanaged<App>.fromOpaque(ref).takeUnretainedValue()
-        let code = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .keyDown && code == 53 {
-          DispatchQueue.main.async { app.studio.cancel() }
-        } else if type == .flagsChanged {
-          let key = DictationKey.saved
-          if code == key.keyCode {
-            let down = event.flags.contains(key.cgFlag)
-            let time = Double(event.timestamp) / 1e9
-            DispatchQueue.main.async { app.edge(down, time) }
-            if key == .fn
-              && event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+    // Intercept bare Globe presses before session shortcuts when macOS allows it.
+    func makeTap(_ location: CGEventTapLocation) -> CFMachPort? {
+      CGEvent.tapCreate(
+        tap: location, place: .headInsertEventTap, options: .defaultTap,
+        eventsOfInterest: CGEventMask(mask),
+        callback: { _, type, event, ref in
+          guard let ref else { return Unmanaged.passUnretained(event) }
+          let app = Unmanaged<App>.fromOpaque(ref).takeUnretainedValue()
+          let code = event.getIntegerValueField(.keyboardEventKeycode)
+          if type == .keyDown && code == 53 {
+            DispatchQueue.main.async { app.studio.cancel() }
+          } else if type == .flagsChanged {
+            let key = DictationKey.saved
+            if code == key.keyCode {
+              let down = event.flags.contains(key.cgFlag)
+              let time = Double(event.timestamp) / 1e9
+              DispatchQueue.main.async { app.edge(down, time) }
+              if key == .fn
+                && event.flags.intersection([
+                  .maskCommand, .maskControl, .maskAlternate, .maskShift,
+                ])
                 .isEmpty
-            {
-              return nil
+              {
+                return nil
+              }
             }
           }
-        }
-        return Unmanaged.passUnretained(event)
-      }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+          return Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+    }
+    tap = makeTap(.cghidEventTap) ?? makeTap(.cgSessionEventTap)
     if let tap {
       CFRunLoopAddSource(
         CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)

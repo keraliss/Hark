@@ -117,3 +117,32 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(restored.minute(at: start.addingTimeInterval(60)) == 0)
   #expect(restored.today(at: start.addingTimeInterval(90000)) == 0)
 }
+
+@MainActor @Test func routeChangeRetriesOnceAndIgnoresDuplicateNotifications() async throws {
+  let recovery = InputRecovery()
+  var events: [String] = []
+  func interrupt() {
+    recovery.interrupt(
+      disconnect: { events.append("detach") },
+      reconnect: { events.append("restart") },
+      failed: { events.append("failed") })
+  }
+  interrupt()
+  interrupt()
+  #expect(events == ["detach"])
+  try await sleepMS(400)
+  #expect(events == ["detach", "restart"])
+  interrupt()
+  interrupt()
+  #expect(events == ["detach", "restart", "failed"])
+}
+
+@MainActor @Test func stoppedRecordingCannotReopenMicrophone() async throws {
+  let recovery = InputRecovery()
+  var restarts = 0
+  recovery.interrupt(disconnect: {}, reconnect: { restarts += 1 }, failed: {})
+  recovery.stop()
+  recovery.interrupt(disconnect: {}, reconnect: { restarts += 1 }, failed: {})
+  try await sleepMS(400)
+  #expect(restarts == 0)
+}

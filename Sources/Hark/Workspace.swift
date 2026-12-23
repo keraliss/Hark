@@ -434,6 +434,12 @@ struct Workspace: View {
       Picker("Shortcut", selection: $studio.key) {
         ForEach(DictationKey.allCases, id: \.self) { Text($0.title).tag($0) }
       }.disabled(studio.active)
+      if studio.key.conflictsWithDictation {
+        Label(
+          "macOS also uses double-Fn for Dictation. In System Settings → Keyboard, set the Globe key to Do Nothing and choose a different Dictation shortcut.",
+          systemImage: "exclamationmark.triangle"
+        ).font(.callout).foregroundStyle(.orange)
+      }
       Picker("Language", selection: $language) {
         ForEach(SpeechLanguage.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
       }

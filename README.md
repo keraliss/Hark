@@ -29,6 +29,7 @@ Google applies [project quotas](https://aistudio.google.com/docs/rate-limits) an
 ## Dictate
 
 * Focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.
+* If double-Fn also starts Apple Dictation, open System Settings → Keyboard, choose Do Nothing for the Globe key and change the Dictation shortcut. Alternatively, select left Control in Hark.
 * Double-tap the shortcut or click the floating black bar for continuous dictation. Tap once or click Stop to finish. Escape cancels pending insertion.
 * Search History to copy text, retry failed recordings or reveal them in Finder. Dictionary accepts up to 80 spelling hints.
 

@@ -67,8 +67,13 @@ import HarkCore
     mode = next
     token = UUID()
     let id = token
-    if NSApp.isActive { NSApp.hide(nil) }
     Task { [self] in
+      // Avoid opening and immediately tearing down Core Audio on the first quick tap.
+      if next == .hold {
+        try? await sleepMS(120)
+        guard id == token, active else { return }
+      }
+      if NSApp.isActive { NSApp.hide(nil) }
       let ok = await AVCaptureDevice.requestAccess(for: .audio)
       guard id == token, active else { return }
       guard ok else {
@@ -79,9 +84,14 @@ import HarkCore
         if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
           let capture = LiveRecorder(key: key, continuous: next == .continuous)
           capture.onLevel = recorder.onLevel
-          capture.onFailure = { [weak self] in
-            self?.stop()
-            self?.notify("Microphone interrupted. Check your input.")
+          capture.onFailure = { [weak self, weak capture] reason in
+            guard let self, let capture, self.live === capture, self.active else { return }
+            // No more samples can arrive. Preserve any pending speech without a fake tail.
+            self.stop(interrupted: true)
+            self.notify(
+              self.key.conflictsWithDictation
+                ? "Mic interrupted. Change the macOS double-Fn shortcut in Keyboard settings."
+                : reason)
           }
           capture.onSegment = { [weak self] clip, session in
             guard let self else {
@@ -117,14 +127,20 @@ import HarkCore
     }
   }
 
-  func stop() {
+  func stop() { stop(interrupted: false) }
+
+  private func stop(interrupted: Bool) {
     guard active else { return }
     wasContinuous = mode == .continuous
     recorder.continuous = false
     recorder.splitHeld = false
-    live?.continuous = false
+    live?.prepareToStop()
     let delay = live?.tailMS ?? recorder.remainingTailMS
     mode = .idle
+    if interrupted {
+      finishTail()
+      return
+    }
     tail = Task {
       try? await sleepMS(delay)
       if !Task.isCancelled { finishTail() }

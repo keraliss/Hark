@@ -45,6 +45,12 @@ enum DictationKey: String, CaseIterable, Codable, Sendable {
     }
   }
 
+  var conflictsWithDictation: Bool {
+    self == .fn
+      && UserDefaults.standard.persistentDomain(forName: "com.apple.HIToolbox")?["AppleFnUsageType"]
+        as? Int == 3
+  }
+
   static var saved: DictationKey {
     get {
       if let raw = UserDefaults.standard.string(forKey: "dictationKey"),
