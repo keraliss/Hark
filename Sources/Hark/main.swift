@@ -95,9 +95,19 @@ import SwiftUI
         self?.place()
       }.store(in: &bag)
     }
+    QuotaPause.shared.$paused.dropFirst().receive(on: DispatchQueue.main).sink {
+      [weak self] paused in
+      guard let self else { return }
+      if paused {
+        self.studio.pauseForQuota()
+        self.open()
+      } else {
+        self.studio.notice = ""
+      }
+    }.store(in: &bag)
     check()
     place()
-    if !studio.ready { open() }
+    if !studio.ready || QuotaPause.shared.paused { open() }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -117,12 +127,18 @@ import SwiftUI
     window.makeKeyAndOrderFront(nil)
   }
   @objc func toggle() {
+    if QuotaPause.shared.paused {
+      open()
+      return
+    }
     if studio.active { studio.stop() } else { studio.begin(.continuous) }
   }
   func place() {
     icon.button?.image = NSImage(
       systemSymbolName: studio.active ? "mic.fill" : "waveform", accessibilityDescription: "Hark")
-    icon.menu?.item(at: 1)?.title = studio.active ? "Stop dictation" : "Start dictation"
+    icon.menu?.item(at: 1)?.title =
+      QuotaPause.shared.paused
+      ? "Review Google limits…" : studio.active ? "Stop dictation" : "Start dictation"
     guard
       let area =
         (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?
@@ -193,10 +209,14 @@ import SwiftUI
     let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self else { return }
-        let down = CGEventSource.flagsState(.hidSystemState).contains(self.studio.key.cgFlag)
+        let key = self.studio.key
+        let down =
+          CGEventSource.flagsState(.hidSystemState).contains(key.cgFlag)
+          || CGEventSource.keyState(.hidSystemState, key: key.keyCode)
         self.handle(
           self.shortcut.recoverRelease(
-            physicallyDown: down, at: ProcessInfo.processInfo.systemUptime))
+            physicallyDown: down, at: ProcessInfo.processInfo.systemUptime,
+            requireObservedDown: self.studio.key == .fn))
       }
     }
     releaseWatch = timer
@@ -242,37 +262,31 @@ import SwiftUI
   }
   func installTap() {
     let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
-    // Intercept bare Globe presses before session shortcuts when macOS allows it.
-    func makeTap(_ location: CGEventTapLocation) -> CFMachPort? {
-      CGEvent.tapCreate(
-        tap: location, place: .headInsertEventTap, options: .defaultTap,
-        eventsOfInterest: CGEventMask(mask),
-        callback: { _, type, event, ref in
-          guard let ref else { return Unmanaged.passUnretained(event) }
-          let app = Unmanaged<App>.fromOpaque(ref).takeUnretainedValue()
-          let code = event.getIntegerValueField(.keyboardEventKeycode)
-          if type == .keyDown && code == 53 {
-            DispatchQueue.main.async { app.studio.cancel() }
-          } else if type == .flagsChanged {
-            let key = DictationKey.saved
-            if code == key.keyCode {
-              let down = event.flags.contains(key.cgFlag)
-              let time = Double(event.timestamp) / 1e9
-              DispatchQueue.main.async { app.edge(down, time) }
-              if key == .fn
-                && event.flags.intersection([
-                  .maskCommand, .maskControl, .maskAlternate, .maskShift,
-                ])
+    tap = CGEvent.tapCreate(
+      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+      eventsOfInterest: CGEventMask(mask),
+      callback: { _, type, event, ref in
+        guard let ref else { return Unmanaged.passUnretained(event) }
+        let app = Unmanaged<App>.fromOpaque(ref).takeUnretainedValue()
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .keyDown && code == 53 {
+          DispatchQueue.main.async { app.studio.cancel() }
+        } else if type == .flagsChanged {
+          let key = DictationKey.saved
+          if code == key.keyCode {
+            let down = event.flags.contains(key.cgFlag)
+            let time = Double(event.timestamp) / 1e9
+            DispatchQueue.main.async { app.edge(down, time) }
+            if key == .fn
+              && event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
                 .isEmpty
-              {
-                return nil
-              }
+            {
+              return nil
             }
           }
-          return Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-    }
-    tap = makeTap(.cghidEventTap) ?? makeTap(.cgSessionEventTap)
+        }
+        return Unmanaged.passUnretained(event)
+      }, userInfo: Unmanaged.passUnretained(self).toOpaque())
     if let tap {
       CFRunLoopAddSource(
         CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)

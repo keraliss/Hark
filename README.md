@@ -26,6 +26,8 @@ Bengali + English restores common English technical terms locally after Live tra
 
 Google applies [project quotas](https://aistudio.google.com/docs/rate-limits) and may charge billed projects. Avoid sensitive, personal or confidential audio on the [unpaid service](https://ai.google.dev/gemini-api/terms).
 
+When Google reports a rate limit, exhausted quota or billing issue, Hark pauses new requests, including retries and key tests. Check your project in AI Studio before choosing Resume. This does not upgrade your account. Already submitted requests may still complete. A billed project can charge from the first request, so use an unbilled project for free-only use. The local estimate is not a billing cap.
+
 ## Dictate
 
 * Focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.

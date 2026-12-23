@@ -61,6 +61,7 @@ import HarkCore
   func begin(_ next: Mode) {
     guard !active else { return }
     if tail != nil { finishTail() }
+    guard !QuotaPause.shared.paused else { return notify(QuotaPause.message) }
     guard configured else { return notify("Add your Gemini key in Hark settings.") }
     guard AXIsProcessTrusted() else { return notify("Allow Accessibility in Hark settings.") }
     notice = ""
@@ -68,11 +69,6 @@ import HarkCore
     token = UUID()
     let id = token
     Task { [self] in
-      // Avoid opening and immediately tearing down Core Audio on the first quick tap.
-      if next == .hold {
-        try? await sleepMS(120)
-        guard id == token, active else { return }
-      }
       if NSApp.isActive { NSApp.hide(nil) }
       let ok = await AVCaptureDevice.requestAccess(for: .audio)
       guard id == token, active else { return }
@@ -104,7 +100,10 @@ import HarkCore
                 let text = await session.finish()
                 return (
                   text,
-                  text == nil ? "Live transcription failed. Retry with standard Gemini." : nil,
+                  text == nil
+                    ? (QuotaPause.shared.paused
+                      ? QuotaPause.message
+                      : "Live transcription failed. Retry with standard Gemini.") : nil,
                   GeminiLive.model
                 )
               })
@@ -125,6 +124,11 @@ import HarkCore
         notify(error.localizedDescription)
       }
     }
+  }
+
+  func pauseForQuota() {
+    if active { stop(interrupted: true) } else if tail != nil { finishTail() }
+    notify(QuotaPause.message)
   }
 
   func stop() { stop(interrupted: false) }
@@ -219,7 +223,9 @@ import HarkCore
               audioData: part.clip.data, error: result.1 ?? "Request failed", engine: result.2)
           }
         }
-        return notify("Incomplete dictation. Check History to retry.")
+        return notify(
+          QuotaPause.shared.paused
+            ? QuotaPause.message : "Incomplete dictation. Check History to retry.")
       }
       guard !text.isEmpty else { return notify("No clear speech heard") }
       let entry = history.record(text, engine: results[0].2, pasted: false)

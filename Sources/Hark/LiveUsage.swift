@@ -83,7 +83,11 @@ struct LiveUsageMeter: View {
         }
         ProgressView(value: Double(min(used, free)), total: Double(free)).tint(Color.sea)
         HStack {
-          Text("≈\(used) used · ≈\(max(0, free-used)) left of \(free) TPM")
+          if QuotaPause.shared.paused {
+            Text("≈\(used) audio tokens used")
+          } else {
+            Text("≈\(used) used · ≈\(max(0, free-used)) left of \(free) TPM")
+          }
           Spacer()
           Text("Latest ≈\(usage.latest) · Today ≈\(usage.today(at: context.date))")
         }.monospacedDigit()

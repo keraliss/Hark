@@ -59,3 +59,31 @@ import Testing
   _ = key.recoverRelease(physicallyDown: false, at: 2)
   #expect(key.recoverRelease(physicallyDown: false, at: 2.03) == .finish)
 }
+
+@Test func filteredFnFlagsCannotEndAHoldOrConsumeTheNextTap() {
+  var key = VoiceShortcut()
+  #expect(key.update(down: true, at: 0, active: false) == .begin)
+  for tick in 1...100 {
+    #expect(
+      key.recoverRelease(physicallyDown: false, at: Double(tick) * 0.03, requireObservedDown: true)
+        == nil)
+  }
+  #expect(key.update(down: false, at: 3.1, active: false) == .finish)
+  #expect(key.update(down: true, at: 4, active: false) == .begin)
+  #expect(key.update(down: false, at: 4.13, active: false) == .cancelTap)
+  #expect(key.update(down: true, at: 4.23, active: false) == .enable)
+  #expect(key.update(down: false, at: 4.33, active: true) == nil)
+}
+
+@Test func fnReleaseRecoveryNeedsEvidenceForEachPress() {
+  var key = VoiceShortcut()
+  _ = key.update(down: true, at: 0, active: false)
+  _ = key.recoverRelease(physicallyDown: true, at: 0.03, requireObservedDown: true)
+  _ = key.recoverRelease(physicallyDown: false, at: 0.1, requireObservedDown: true)
+  #expect(
+    key.recoverRelease(physicallyDown: false, at: 0.13, requireObservedDown: true) == .cancelTap)
+  #expect(key.update(down: true, at: 0.25, active: false) == .enable)
+  _ = key.recoverRelease(physicallyDown: false, at: 0.28, requireObservedDown: true)
+  _ = key.recoverRelease(physicallyDown: false, at: 0.31, requireObservedDown: true)
+  #expect(key.isPressed)
+}

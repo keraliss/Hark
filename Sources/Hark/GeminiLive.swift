@@ -1,13 +1,18 @@
 import Foundation
 
 protocol LiveSocket: AnyObject, Sendable {
+  var rejectionCode: Int? { get }
+  var rejectionReason: String? { get }
   func resume()
   func send(_ message: URLSessionWebSocketTask.Message) async throws
   func receive() async throws -> URLSessionWebSocketTask.Message
   func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
 }
 
-extension URLSessionWebSocketTask: LiveSocket {}
+extension URLSessionWebSocketTask: LiveSocket {
+  var rejectionCode: Int? { (response as? HTTPURLResponse)?.statusCode }
+  var rejectionReason: String? { closeReason.flatMap { String(data: $0, encoding: .utf8) } }
+}
 
 /// One manual activity per shortcut hold or continuous dictation segment.
 @MainActor final class GeminiLive {
@@ -42,6 +47,11 @@ extension URLSessionWebSocketTask: LiveSocket {}
 
   struct Reply: Decodable {
     struct Ready: Decodable {}
+    struct Rejection: Decodable {
+      let code: Int?
+      let message, status: String?
+    }
+    let error: Rejection?
     struct Content: Decodable {
       struct Transcript: Decodable { let text: String }
       let inputTranscription: Transcript?
@@ -73,9 +83,10 @@ extension URLSessionWebSocketTask: LiveSocket {}
 
   init(
     socket: any LiveSocket, probe: Bool = false, started: Date = Date(), usage: UsageStore? = nil,
-    dictionary: String = ""
+    dictionary: String = "", quota: QuotaPause? = nil
   ) {
     self.socket = socket
+    let gate = quota ?? QuotaPause.shared
     let (stream, input) = AsyncStream<Data>.makeStream()
     self.input = input
     let language = SpeechLanguage.saved
@@ -86,24 +97,39 @@ extension URLSessionWebSocketTask: LiveSocket {}
     }
     result = Task {
       defer {
+        gate.check(code: socket.rejectionCode, detail: socket.rejectionReason)
         usage?.save()
         setupTimeout.cancel()
         input.finish()
         socket.cancel(with: .normalClosure, reason: nil)
       }
-      func send(_ json: [String: Any]) async throws {
+      @MainActor func send(_ json: [String: Any]) async throws {
+        guard !gate.paused else { throw HarkError(QuotaPause.message) }
         let bytes = try JSONSerialization.data(withJSONObject: json)
         try await socket.send(.string(String(decoding: bytes, as: UTF8.self)))
       }
-      @Sendable func receive() async throws -> Reply {
+      @MainActor @Sendable func receive() async throws -> Reply {
         let data: Data
-        switch try await socket.receive() {
+        let message: URLSessionWebSocketTask.Message
+        do { message = try await socket.receive() } catch {
+          gate.check(code: socket.rejectionCode, detail: socket.rejectionReason)
+          throw error
+        }
+        switch message {
         case .data(let bytes): data = bytes
         case .string(let string): data = Data(string.utf8)
         @unknown default: throw HarkError("Unknown Live response")
         }
-        return try JSONDecoder().decode(Reply.self, from: data)
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        if let error = reply.error {
+          gate.check(
+            code: error.code,
+            detail: [error.status, error.message].compactMap { $0 }.joined(separator: " "))
+          throw HarkError("Google rejected the Live request.")
+        }
+        return reply
       }
+      guard !gate.paused else { throw HarkError(QuotaPause.message) }
       socket.resume()
       try await send(config)
       guard try await receive().setupComplete != nil else { throw HarkError("Live setup failed") }

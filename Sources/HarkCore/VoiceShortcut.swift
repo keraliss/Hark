@@ -7,6 +7,7 @@ public struct VoiceShortcut {
   private var tapped: TimeInterval?
   private var consumed = false
 
+  private var observedDown = false
   private var firstMissing: TimeInterval?
   public var isPressed: Bool { pressed != nil }
 
@@ -14,8 +15,15 @@ public struct VoiceShortcut {
 
   /// A lost modifier release must not leave every future down edge looking like a repeat.
   /// Use the first missing sample as the release time so a quick tap still counts.
-  public mutating func recoverRelease(physicallyDown: Bool, at time: TimeInterval) -> Action? {
-    guard isPressed, !physicallyDown else {
+  public mutating func recoverRelease(
+    physicallyDown: Bool, at time: TimeInterval,
+    requireObservedDown: Bool = false
+  ) -> Action? {
+    // A filtered Globe event can be absent from HID flags throughout the hold.
+    // Only infer its release after seeing a positive sample for this press.
+    guard let pressed else { return nil }
+    if physicallyDown { observedDown = true }
+    if physicallyDown || (requireObservedDown && !observedDown && time - pressed < 600) {
       firstMissing = nil
       return nil
     }
@@ -30,6 +38,7 @@ public struct VoiceShortcut {
     firstMissing = nil
     if down {
       guard pressed == nil else { return nil }
+      observedDown = false
       pressed = time
       defer { tapped = nil }
       if active {

@@ -63,6 +63,7 @@ extension View {
 }
 
 struct Workspace: View {
+  @ObservedObject private var quota = QuotaPause.shared
   @ObservedObject var studio: Studio
   @ObservedObject var history: DictationHistory
   @State var page: Page = .home
@@ -118,8 +119,11 @@ struct Workspace: View {
           page = .settings
         } label: {
           HStack {
-            Circle().fill(studio.ready ? Color.sea : .orange).frame(width: 7, height: 7)
-            Text(studio.ready ? "Ready to dictate" : "Finish setup").font(
+            Circle().fill(!quota.paused && studio.ready ? Color.sea : .orange).frame(
+              width: 7, height: 7)
+            Text(
+              quota.paused ? "Dictation paused" : studio.ready ? "Ready to dictate" : "Finish setup"
+            ).font(
               .system(size: 12, weight: .medium))
           }.padding(10)
         }.buttonStyle(.plain)
@@ -147,6 +151,7 @@ struct Workspace: View {
               }.buttonStyle(.plain)
             }
           }
+          QuotaWarning()
           if let warning = history.storageWarning {
             Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
           }
@@ -157,7 +162,7 @@ struct Workspace: View {
           case .settings: settings
           }
         }.padding(.horizontal, 34).padding(.top, 54).padding(.bottom, 28)
-      }.id(page)
+      }.id(page).id(quota.paused)
     }
     .frame(minWidth: 820, minHeight: 575)
     .background(
@@ -170,7 +175,7 @@ struct Workspace: View {
     .foregroundStyle(.white).tint(.sea).environment(\.colorScheme, .dark)
   }
 
-  @ViewBuilder var home: some View {
+  var startCard: some View {
     ZStack(alignment: .leading) {
       LinearGradient(
         colors: [Color.sea.opacity(0.09), Color.iris.opacity(0.12)], startPoint: .leading,
@@ -210,6 +215,10 @@ struct Workspace: View {
       }.padding(26)
     }.frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 21))
       .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(.white.opacity(0.11)))
+  }
+
+  @ViewBuilder var home: some View {
+    if !quota.paused { startCard }
     if live { LiveUsageMeter() }
     HStack(spacing: 18) {
       hint("Hold", "Release to type", "mic")
@@ -292,7 +301,7 @@ struct Workspace: View {
               errors[entry.id] = await studio.retryDictation(entry)
               retrying = nil
             }
-          }.foregroundStyle(Color.sea).disabled(retrying != nil)
+          }.foregroundStyle(Color.sea).disabled(quota.paused || retrying != nil)
         } else {
           if !entry.pasted { Text("Not pasted").foregroundStyle(.orange) }
           Spacer()
@@ -400,7 +409,7 @@ struct Workspace: View {
         Link("Get API key ↗", destination: URL(string: "https://aistudio.google.com/apikey")!)
       }
       Text(
-        "Audio and spelling hints go to Google Gemini. Hark keeps the last 100 dictations and failed recordings on this Mac."
+        "Google receives audio and spelling hints. Billed projects may charge from the first request. Hark keeps the last 100 dictations and failed recordings on this Mac."
       ).foregroundStyle(.secondary).font(.callout)
       HStack {
         SecureField(studio.configured ? "Replace API key" : "Paste Gemini API key", text: $secret)
@@ -426,7 +435,7 @@ struct Workspace: View {
             }
             testing = false
           }
-        }.disabled(!studio.configured || testing)
+        }.disabled(quota.paused || !studio.configured || testing)
       }
       if !result.isEmpty { Text(result).font(.caption).textSelection(.enabled) }
     }.surface()

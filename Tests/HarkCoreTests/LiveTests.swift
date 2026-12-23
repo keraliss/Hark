@@ -5,6 +5,14 @@ import Testing
 @testable import Hark
 
 private final class FakeSocket: LiveSocket, @unchecked Sendable {
+  let rejectionCode: Int?
+  let rejectionReason: String?
+  let rejection: String?
+  init(code: Int? = nil, reason: String? = nil, rejection: String? = nil) {
+    self.rejectionCode = code
+    self.rejectionReason = reason
+    self.rejection = rejection
+  }
   private let lock = NSLock()
   private var messages: [String] = []
   private let (events, feed) = AsyncStream<String>.makeStream()
@@ -14,6 +22,14 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   func send(_ message: URLSessionWebSocketTask.Message) async throws {
     guard case .string(let json) = message else { throw HarkError("Expected JSON") }
     lock.withLock { messages.append(json) }
+    if json.contains("setup"), let rejection {
+      feed.yield(rejection)
+      return
+    }
+    if json.contains("setup"), rejectionCode != nil || rejectionReason != nil {
+      feed.finish()
+      return
+    }
     if json.contains("setup") { feed.yield(#"{"setupComplete":{}}"#) }
     if json.contains("activityEnd") {
       feed.yield(#"{"serverContent":{"interimInputTranscription":{"text":"discard"}}}"#)
@@ -145,4 +161,30 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   recovery.interrupt(disconnect: {}, reconnect: { restarts += 1 }, failed: {})
   try await sleepMS(400)
   #expect(restarts == 0)
+}
+
+@MainActor @Test func quotaBlocksAudioAndSurvivesRestartUntilResume() async throws {
+  let suite = UUID().uuidString
+  let defaults = try #require(UserDefaults(suiteName: suite))
+  defer { defaults.removePersistentDomain(forName: suite) }
+  let gate = QuotaPause(defaults: defaults)
+  for socket in [
+    FakeSocket(code: 429), FakeSocket(code: 402), FakeSocket(reason: "Quota exceeded"),
+    FakeSocket(rejection: #"{"error":{"status":"RESOURCE_EXHAUSTED","code":429}}"#),
+  ] {
+    let session = GeminiLive(socket: socket, quota: gate)
+    session.append(Data([1, 2]))
+    let result = await session.finish()
+    #expect(result == nil)
+    #expect(socket.sent.count == 1)
+    #expect(gate.paused)
+    let blocked = FakeSocket()
+    _ = await GeminiLive(socket: blocked, probe: true, quota: QuotaPause(defaults: defaults))
+      .finish()
+    #expect(blocked.sent.isEmpty)
+    gate.resume()
+    #expect(!QuotaPause(defaults: defaults).paused)
+  }
+  #expect(!gate.check(code: 503, detail: "Service unavailable"))
+  #expect(!gate.check(code: 403, detail: "Invalid key"))
 }

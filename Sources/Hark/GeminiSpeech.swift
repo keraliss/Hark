@@ -249,7 +249,8 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     guard let result = try? JSONDecoder().decode(Transcript.self, from: Data(text.utf8))
     else { return nil }
     guard result.speech_detected else { return "" }
-    return junk(result.transcript) ? "" : result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    return junk(result.transcript)
+      ? "" : result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   /// Lone digits or punctuation ("0", ".", "…") are what noise turns into.
@@ -328,6 +329,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     ]
     for thinking in [true, false] {
       guard !Task.isCancelled else { return .stop("Cancelled") }
+      guard !QuotaPause.shared.paused else { return .stop(QuotaPause.message) }
       var req = URLRequest(url: url)
       req.httpMethod = "POST"
       req.timeoutInterval = timeout
@@ -352,14 +354,14 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
           return .transcript(model: model, text: words)
         }
         let msg = extractErrorMessage(data) ?? ""
+        if QuotaPause.shared.check(code: code, detail: msg) { return .stop(QuotaPause.message) }
         if code == 400, thinking, msg.lowercased().contains("thinking") { continue }
         if code == 401 || code == 403 || (code == 400 && msg.lowercased().contains("api key")) {
           return .stop("Check the Gemini API key in Settings.")
         }
         if code == 404 { retired.insert(model) }
-        if code == 429 || code == 503 {
+        if code == 503 {
           retryAfter[model] = .now + .seconds(30)
-          if code == 429 { return .retry("Gemini rate limit reached. Try again shortly.") }
           return .retry("Gemini is busy. Try again shortly.")
         }
         return .retry("Gemini HTTP \(code): \(msg)")
@@ -388,6 +390,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
 
   /// Quick 1-second connectivity & key check against Gemini API.
   func testGeminiKey() async -> String {
+    guard !QuotaPause.shared.paused else { return QuotaPause.message }
     guard let apiKey = Self.geminiKey else { return "No key saved yet." }
     let model = Self.modelOverride.isEmpty ? Self.accurateLadder[0] : Self.modelOverride
     guard
@@ -408,6 +411,9 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
       let (data, resp) = try await URLSession.shared.data(for: req)
       let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
       if code == 200 { return "Connected. \(model) is working." }
+      if QuotaPause.shared.check(code: code, detail: Self.extractErrorMessage(data)) {
+        return QuotaPause.message
+      }
       return "HTTP \(code): \(Self.extractErrorMessage(data) ?? "Request rejected")"
     } catch {
       return "Network error: \(error.localizedDescription)"
