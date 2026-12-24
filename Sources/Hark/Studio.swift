@@ -8,7 +8,8 @@ import HarkCore
   @Published private(set) var pending = 0
   @Published var notice = ""
   @Published var configured = GeminiSpeech.installed
-  @Published var trusted = AXIsProcessTrusted()
+  @Published var access = DictationAccess.current
+  private var manual = ManualTranscript()
   @Published var mic = AVCaptureDevice.authorizationStatus(for: .audio)
   @Published var key = DictationKey.saved { didSet { DictationKey.saved = key } }
   let history: DictationHistory
@@ -37,7 +38,7 @@ import HarkCore
     let task: Task<(String?, String?, String), Never>
   }
   private var parts: [Part] = []
-  var ready: Bool { configured && trusted && mic == .authorized }
+  var ready: Bool { configured && mic == .authorized }
   var active: Bool { mode != .idle }
   var busy: Bool { pending > 0 || tail != nil }
 
@@ -72,7 +73,6 @@ import HarkCore
     if tail != nil { finishTail() }
     guard !QuotaPause.shared.paused else { return notify(QuotaPause.message) }
     guard configured else { return notify("Add your Gemini key in Hark settings.") }
-    guard AXIsProcessTrusted() else { return notify("Allow Accessibility in Hark settings.") }
     notice = ""
     mode = next
     token = UUID()
@@ -214,7 +214,6 @@ import HarkCore
 
   private func upload(_ clip: DictationClip) -> Part {
     let service = GeminiSpeech()
-    service.contextApp = NSWorkspace.shared.frontmostApplication?.localizedName
     return Part(
       clip: clip,
       task: Task {
@@ -261,6 +260,15 @@ import HarkCore
       }
       guard !text.isEmpty else { return notify("No clear speech heard") }
       let entry = history.record(text, engine: results[0].2, pasted: false)
+      if !DictationAccess.current.autoPaste {
+        let words = manual.append(text, session: session)
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(words, forType: .string) else {
+          return notify("Copy failed. See History.")
+        }
+        return notify(active ? "Clipboard updated. Paste after stopping." : "Copied. Press ⌘V to paste.")
+      }
       if NSApp.isActive {
         history.copy(entry)
         return notify("Copied. Press ⌘V to paste.")

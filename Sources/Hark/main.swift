@@ -150,11 +150,11 @@ import SwiftUI
       panel.ignoresMouseEvents = studio.mode == .hold
       panel.present(
         RecordingPill(
-          meter: studio.meter, continuous: studio.mode == .continuous, key: studio.key.cap,
+          meter: studio.meter, continuous: studio.mode == .continuous, key: studio.access.shortcuts ? studio.key.cap : "",
           processing: studio.pending > 0, notice: studio.notice, stop: studio.stop), in: area)
     } else if studio.busy {
       panel.ignoresMouseEvents = true
-      panel.present(DictationProgress(status: "Transcribing…"), in: area)
+      panel.present(DictationProgress(status: "Transcribing…", canCancel: studio.access.autoPaste), in: area)
     } else if !studio.notice.isEmpty {
       panel.present(
         Button {
@@ -169,7 +169,7 @@ import SwiftUI
     } else {
       panel.present(
         IdlePill(
-          key: studio.key.cap, expanded: expanded,
+          key: studio.access.shortcuts ? studio.key.cap : "", expanded: expanded,
           hover: { [weak self] inside in
             guard let self, inside != expanded else { return }
             expanded = inside
@@ -178,24 +178,29 @@ import SwiftUI
     }
   }
   func check() {
-    let trusted = AXIsProcessTrusted()
+    let access = DictationAccess.current
     let mic = AVCaptureDevice.authorizationStatus(for: .audio)
-    if trusted != studio.trusted { studio.trusted = trusted }
+    if access != studio.access {
+      if let tap { CFMachPortInvalidate(tap) }
+      tap = nil
+      nextTapAttempt = 0
+      if shortcut.isPressed && studio.mode == .hold { studio.stop() }
+      shortcut = VoiceShortcut()
+      releaseWatch?.invalidate()
+      releaseWatch = nil
+      studio.access = access
+    }
     if mic != studio.mic { studio.mic = mic }
     if let tap, !CFMachPortIsValid(tap) { self.tap = nil }
     let now = ProcessInfo.processInfo.systemUptime
-    if trusted && tap == nil && now >= nextTapAttempt {
+    if access.shortcuts && tap == nil && now >= nextTapAttempt {
       nextTapAttempt = now + 5
       installTap()
-      if tap == nil && monitors.isEmpty { installFallback() }
+      if access.autoPaste && tap == nil && monitors.isEmpty { installFallback() }
     }
-    if !trusted || tap != nil {
+    if !access.autoPaste || tap != nil {
       for monitor in monitors { NSEvent.removeMonitor(monitor) }
       monitors.removeAll()
-    }
-    if !trusted && tap != nil {
-      if let old = tap { CFMachPortInvalidate(old) }
-      tap = nil
     }
     if let tap, !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
     if !panel.isVisible || !NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) {
@@ -261,10 +266,10 @@ import SwiftUI
     }
   }
   func installTap() {
-    let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+    let access = studio.access
     tap = CGEvent.tapCreate(
-      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-      eventsOfInterest: CGEventMask(mask),
+      tap: .cgSessionEventTap, place: .headInsertEventTap, options: access.autoPaste ? .defaultTap : .listenOnly,
+      eventsOfInterest: access.eventMask,
       callback: { _, type, event, ref in
         guard let ref else { return Unmanaged.passUnretained(event) }
         let app = Unmanaged<App>.fromOpaque(ref).takeUnretainedValue()
@@ -277,7 +282,7 @@ import SwiftUI
             let down = event.flags.contains(key.cgFlag)
             let time = Double(event.timestamp) / 1e9
             DispatchQueue.main.async { app.edge(down, time) }
-            if key == .fn
+            if app.studio.access.autoPaste && key == .fn
               && event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
                 .isEmpty
             {

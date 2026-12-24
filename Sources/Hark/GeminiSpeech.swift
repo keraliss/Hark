@@ -150,8 +150,6 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   private(set) var lastError: String?
   /// The model that produced the last transcript.
   private(set) var lastModel: String?
-  /// Set by the engine before a request: the app in front, used as a spelling hint.
-  var contextApp: String?
   /// Fast mode tries Flash-Lite first. Quicker, but worse at keeping English words in English inside Bengali speech.
   static var fastSpeech: Bool {
     get { UserDefaults.standard.bool(forKey: "fastSpeech") }
@@ -204,9 +202,6 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
 
   private func userPrompt() -> String {
     var hints: [String] = []
-    if let app = contextApp, !app.isEmpty {
-      hints.append("The text goes into the app \(app.prefix(40)).")
-    }
     let words = Self.vocabulary.split(whereSeparator: { $0 == "," || $0 == "\n" })
       .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(80)
     if !words.isEmpty {

@@ -44,6 +44,7 @@ enum Input {
     // Serialize clipboard access only. The HUD and next transcription need not wait for restoration.
     await clipboardRestore?.value
     guard valid() else { return true }
+    guard DictationAccess.current.autoPaste else { throw HarkError("Paste access unavailable.") }
     let pb = NSPasteboard.general
     let focus = hasFocusedTextField()
     let saved: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
@@ -81,5 +82,51 @@ enum Input {
       }
     }
     return false
+  }
+}
+
+struct DictationAccess: Equatable {
+  let fullAccess: Bool
+  let posting: Bool
+  let listening: Bool
+  var autoPaste: Bool { fullAccess && posting }
+  var shortcuts: Bool { autoPaste || listening }
+  var eventMask: CGEventMask {
+    guard shortcuts else { return 0 }
+    let modifiers: CGEventMask = 1 << CGEventType.flagsChanged.rawValue
+    return autoPaste ? modifiers | (1 << CGEventType.keyDown.rawValue) : modifiers
+  }
+
+  static var current: Self {
+    let full: Bool
+    if #available(macOS 27.3, *) {
+      // AXIsProcessTrusted alone can mean only one app is authorized.
+      #if compiler(>=6.4.4)
+      full = AXIsProcessTrustedWithOptions(
+        [kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications]
+          as CFDictionary)
+      #else
+      full = false
+      #endif
+    } else {
+      full = AXIsProcessTrusted()
+    }
+    let posting = full && CGPreflightPostEventAccess()
+    return Self(fullAccess: full, posting: posting, listening: !posting && CGPreflightListenEventAccess())
+  }
+}
+
+struct ManualTranscript {
+  private var session: UUID?
+  private var text = ""
+
+  mutating func append(_ fragment: String, session id: UUID) -> String {
+    if session != id {
+      session = id
+      text = ""
+    }
+    if !text.isEmpty { text += " " }
+    text += fragment
+    return text
   }
 }
