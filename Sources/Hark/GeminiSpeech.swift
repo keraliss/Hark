@@ -258,7 +258,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   /// Transcribes AAC (.m4a) or WAV audio, failing over across Gemini models on 404/429/503/timeouts.
   /// Returns "" when Gemini heard no speech, nil on failure (see lastError).
   func hearAudio(
-    _ audioData: Data, mimeType: String, preferFast: Bool? = nil, seconds: Double? = nil
+    _ audioData: Data, mimeType: String, preferFast: Bool? = nil, seconds: Double? = nil, singleAttempt: Bool = false
   ) async -> String? {
     lastError = nil
     guard let apiKey = Self.geminiKey else {
@@ -286,8 +286,8 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     if !available.isEmpty { ladder = available }
 
     var result: Response = .stop("No speech model available.")
-    for model in ladder {
-      result = await Self.request(model: model, apiKey: apiKey, payload: payload, timeout: timeout)
+    for model in ladder.prefix(singleAttempt ? 1 : ladder.count) {
+      result = await Self.request(model: model, apiKey: apiKey, payload: payload, timeout: timeout, singleAttempt: singleAttempt)
       if case .retry = result { continue }
       break
     }
@@ -306,7 +306,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     let audio, mime, prompt, system: String
   }
 
-  private static func request(model: String, apiKey: String, payload: AudioPayload, timeout: Double)
+  private static func request(model: String, apiKey: String, payload: AudioPayload, timeout: Double, singleAttempt: Bool = false)
     async -> Response
   {
     guard
@@ -322,7 +322,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
       "systemInstruction": ["parts": [["text": payload.system]]],
       "contents": [["role": "user", "parts": parts]],
     ]
-    for thinking in [true, false] {
+    for thinking in [true, false].prefix(singleAttempt ? 1 : 2) {
       guard !Task.isCancelled else { return .stop("Cancelled") }
       guard !QuotaPause.shared.paused else { return .stop(QuotaPause.message) }
       var req = URLRequest(url: url)

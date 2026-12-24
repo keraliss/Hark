@@ -68,8 +68,11 @@ extension URLSessionWebSocketTask: LiveSocket {
 
   @MainActor private final class Connection {
     var socket: any LiveSocket
+    var rejected = false
+    var setupExpired = false
     init(_ socket: any LiveSocket) { self.socket = socket }
   }
+  private let gate: QuotaPause
   private let connection: Connection
   private let input: AsyncStream<Data>.Continuation
   private let result: Task<String, Error>
@@ -98,6 +101,7 @@ extension URLSessionWebSocketTask: LiveSocket {
     let link = Connection(socket)
     self.connection = link
     let gate = quota ?? QuotaPause.shared
+    self.gate = gate
     let (stream, input) = AsyncStream<Data>.makeStream()
     self.input = input
     let language = SpeechLanguage.saved
@@ -105,7 +109,10 @@ extension URLSessionWebSocketTask: LiveSocket {
     let setupDeadline = ContinuousClock.now + .seconds(8)
     let setupTimeout = Task {
       try? await sleepMS(8000)
-      if !Task.isCancelled { link.socket.cancel(with: .goingAway, reason: nil) }
+      if !Task.isCancelled {
+        link.setupExpired = true
+        link.socket.cancel(with: .goingAway, reason: nil)
+      }
     }
     result = Task {
       defer {
@@ -134,6 +141,7 @@ extension URLSessionWebSocketTask: LiveSocket {
         }
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         if let error = reply.error {
+          link.rejected = true
           gate.check(
             code: error.code,
             detail: [error.status, error.message].compactMap { $0 }.joined(separator: " "))
@@ -261,6 +269,22 @@ extension URLSessionWebSocketTask: LiveSocket {
     result.cancel()
   }
 
+  /// Keep recovery in the original delivery queue, so a later phrase cannot overtake it.
+  func resolve(
+    allowRetry: Bool, retry: () async -> (String?, String)
+  ) async -> (String?, String?, String) {
+    if let text = await finish() { return (text, nil, Self.model) }
+    let code = connection.socket.rejectionCode
+    let blocked = gate.paused || connection.rejected
+      || (code.map { (400..<500).contains($0) } ?? false)
+    if allowRetry && !blocked && !Task.isCancelled && (!result.isCancelled || timedOut) {
+      let (words, engine) = await retry()
+      if let words, !words.trimmed.isEmpty { return (words, nil, engine) }
+      return (nil, gate.paused ? QuotaPause.message : "Live and standard transcription failed.", engine)
+    }
+    return (nil, gate.paused ? QuotaPause.message : failure, Self.model)
+  }
+
   func finish() async -> String? {
     input.finish()
     armTimeout()
@@ -268,7 +292,7 @@ extension URLSessionWebSocketTask: LiveSocket {
     return await withTaskCancellationHandler {
       do { return try await result.value } catch {
         // Never put a raw URLSession error (which can contain the key) into History.
-        if timedOut || (error as? URLError)?.code == .timedOut {
+        if timedOut || connection.setupExpired || (error as? URLError)?.code == .timedOut {
           failure = "Gemini Live timed out."
         } else if let local = error as? HarkError {
           failure = local.message

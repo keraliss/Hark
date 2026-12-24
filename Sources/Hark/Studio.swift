@@ -98,10 +98,7 @@ import HarkCore
             guard let self, let capture, self.live === capture, self.active else { return }
             // No more samples can arrive. Preserve any pending speech without a fake tail.
             self.stop(interrupted: true)
-            self.notify(
-              self.key.conflictsWithDictation
-                ? "Mic interrupted. Change the macOS double-Fn shortcut in Keyboard settings."
-                : reason)
+            self.notify(reason)
           }
           capture.onSegment = { [weak self] clip, session in
             guard let self else {
@@ -111,15 +108,13 @@ import HarkCore
             let part = Part(
               clip: clip,
               task: Task {
-                let text = await session.finish()
-                return (
-                  text,
-                  text == nil
-                    ? (QuotaPause.shared.paused
-                      ? QuotaPause.message
-                      : session.failure ?? "Live transcription failed.") : nil,
-                  GeminiLive.model
-                )
+                let enabled = UserDefaults.standard.bool(forKey: "retryLiveAutomatically")
+                return await session.resolve(allowRetry: enabled && clip.hadSpeech) {
+                  let service = GeminiSpeech()
+                  let text = await service.hearAudio(
+                    clip.data, mimeType: clip.mimeType, seconds: clip.duration, singleAttempt: true)
+                  return (text, service.engineTitle)
+                }
               })
             if self.mode == .continuous {
               self.queue([part], continuous: true)

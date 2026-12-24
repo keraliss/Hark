@@ -78,6 +78,7 @@ struct Workspace: View {
   @State private var testing = false
   @AppStorage("speechLanguage") var language = SpeechLanguage.banglish.rawValue
   @AppStorage("liveTranscription") var live = GeminiLive.enabled
+  @AppStorage("retryLiveAutomatically") var retryLive = false
   @AppStorage("earlyDictation") var early = true
   @AppStorage("fastSpeech") var fast = false
   @AppStorage("speechVocabulary") var vocabulary = ""
@@ -479,8 +480,10 @@ struct Workspace: View {
       Divider()
       Toggle("Gemini Transcribe Live 1", isOn: $live).disabled(studio.active || studio.busy)
       if live {
+        Toggle("Retry Live failures automatically", isOn: $retryLive)
+          .disabled(studio.active || studio.busy)
         Text(
-          "Streams audio to Google while you speak. Only final text is pasted. History retries use the standard Gemini models."
+          "Live streams audio to Google. Automatic retry resends a failed speech clip once to standard Gemini and delivers the result normally. This uses extra quota and may incur charges."
         ).font(.callout).foregroundStyle(.secondary)
       } else {
         HStack {

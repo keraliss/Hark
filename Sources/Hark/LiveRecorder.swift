@@ -271,12 +271,16 @@ final class LivePCM {
   private var state = State.ready
   private var restart: Task<Void, Never>?
 
+  private var attempts = 0
   private var stableSince: ContinuousClock.Instant?
 
   func receivedBuffer(at time: ContinuousClock.Instant) {
     guard state == .retried else { return }
     if let stableSince {
-      if stableSince.duration(to: time) >= .seconds(2) { state = .ready }
+      if stableSince.duration(to: time) >= .seconds(2) {
+        attempts = 0
+        state = .ready
+      }
     } else {
       stableSince = time
     }
@@ -288,19 +292,24 @@ final class LivePCM {
   ) {
     switch state {
     case .waiting, .stopped: return
-    case .retried:
-      state = .stopped
-      failed()
-    case .ready:
+    case .ready, .retried:
+      // A successful engine.start() does not guarantee that buffers will arrive.
+      guard attempts < 3 else {
+        state = .stopped
+        failed()
+        return
+      }
       state = .waiting
       disconnect()
       stableSince = nil
+      let delays = [250, 500, 1000].dropFirst(attempts)
       restart = Task { [weak self] in
         // Headsets may temporarily expose zero channels while switching audio profiles.
-        for delay in [250, 500, 1000] {
+        for delay in delays {
           do { try await sleepMS(delay) } catch { return }
           guard let self, self.state == .waiting else { return }
           do {
+            self.attempts += 1
             try reconnect()
             self.state = .retried
             return
