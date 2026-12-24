@@ -68,6 +68,8 @@ extension URLSessionWebSocketTask: LiveSocket {
   private let input: AsyncStream<Data>.Continuation
   private let result: Task<String, Error>
   private var deadline: Task<Void, Never>?
+  private(set) var failure: String?
+  private var timedOut = false
 
   convenience init(key: String, probe: Bool = false, started: Date = Date()) {
     var url = URLComponents(
@@ -163,7 +165,8 @@ extension URLSessionWebSocketTask: LiveSocket {
       if let prompt = reply.usageMetadata?.promptTokenCount { usage?.save(prompt: prompt) }
       guard let content = reply.serverContent else { continue }
       if let text = content.inputTranscription?.text.trimmed, !text.isEmpty { words.append(text) }
-      if content.turnComplete == true || content.generationComplete == true {
+      // Generation may finish before the separate transcription message arrives.
+      if content.turnComplete == true || (content.generationComplete == true && !words.isEmpty) {
         guard !words.isEmpty else { throw HarkError("No final transcript") }
         return words.joined(separator: " ")
       }
@@ -174,7 +177,10 @@ extension URLSessionWebSocketTask: LiveSocket {
     deadline?.cancel()
     deadline = Task { [weak self] in
       try? await sleepMS(8000)
-      if !Task.isCancelled { self?.cancel() }
+      if !Task.isCancelled {
+        self?.timedOut = true
+        self?.cancel()
+      }
     }
   }
 
@@ -191,7 +197,19 @@ extension URLSessionWebSocketTask: LiveSocket {
     armTimeout()
     defer { deadline?.cancel() }
     return await withTaskCancellationHandler {
-      try? await result.value
+      do { return try await result.value } catch {
+        // Never put a raw URLSession error (which can contain the key) into History.
+        if timedOut || (error as? URLError)?.code == .timedOut {
+          failure = "Gemini Live timed out."
+        } else if let local = error as? HarkError {
+          failure = local.message
+        } else if error is DecodingError {
+          failure = "Gemini Live returned an unreadable response."
+        } else {
+          failure = "Gemini Live connection failed."
+        }
+        return nil
+      }
     } onCancel: {
       Task { @MainActor in self.cancel() }
     }

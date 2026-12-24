@@ -15,6 +15,15 @@ import HarkCore
   let transcriber = GeminiSpeech()
   let meter = VoiceMeter()
   private var live: LiveRecorder?
+  private var pausedInput: AVAudioEngine?
+  private var expireInput: Task<Void, Never>?
+
+  private func takeInput() -> AVAudioEngine? {
+    expireInput?.cancel()
+    expireInput = nil
+    defer { pausedInput = nil }
+    return pausedInput
+  }
   private var inFlight: [UUID: [Part]] = [:]
   private let recorder = DictationRecorder()
   private var hide: Task<Void, Never>?
@@ -78,7 +87,12 @@ import HarkCore
       }
       do {
         if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
-          let capture = LiveRecorder(key: key, continuous: next == .continuous)
+          let capture = LiveRecorder(
+            key: key, continuous: next == .continuous,
+            engine: takeInput() ?? AVAudioEngine())
+          capture.onListening = { [weak self] listening in
+            if listening { self?.meter.start() } else { self?.meter.stop() }
+          }
           capture.onLevel = recorder.onLevel
           capture.onFailure = { [weak self, weak capture] reason in
             guard let self, let capture, self.live === capture, self.active else { return }
@@ -103,7 +117,8 @@ import HarkCore
                   text == nil
                     ? (QuotaPause.shared.paused
                       ? QuotaPause.message
-                      : "Live transcription failed. Retry with standard Gemini.") : nil,
+                      : (session.failure ?? "Live transcription failed.")
+                        + " Retry with standard Gemini.") : nil,
                   GeminiLive.model
                 )
               })
@@ -113,12 +128,12 @@ import HarkCore
               self.parts.append(part)
             }
           }
-          try capture.start()
           live = capture
+          capture.start()
         } else {
           try recorder.start(continuous: next == .continuous)
+          meter.start()
         }
-        meter.start()
       } catch {
         cancel()
         notify(error.localizedDescription)
@@ -157,10 +172,13 @@ import HarkCore
     tail = nil
     meter.stop()
     live?.stop(discard: false)
+    let noBuffers = live?.receivedAudio == false
     live = nil
     if let last = recorder.finish(), last.hadSpeech { parts.append(upload(last)) }
     if !parts.isEmpty {
       queue(parts, continuous: wasContinuous)
+    } else if noBuffers {
+      notify("No microphone input. Check Sound → Input.")
     } else if !wasContinuous {
       notify("No speech heard")
     }
@@ -173,7 +191,16 @@ import HarkCore
       epoch = UUID()
       for batch in inFlight.values { for part in batch { part.task.cancel() } }
     }
-    live?.stop(discard: true)
+    takeInput()?.stop()
+    if all {
+      live?.stop(discard: true)
+    } else if let engine = live?.pauseAfterTap() {
+      pausedInput = engine
+      expireInput = Task { [weak self] in
+        do { try await sleepMS(600) } catch { return }
+        self?.takeInput()?.stop()
+      }
+    }
     live = nil
     tail?.cancel()
     tail = nil

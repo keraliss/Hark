@@ -188,3 +188,37 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(!gate.check(code: 503, detail: "Service unavailable"))
   #expect(!gate.check(code: 403, detail: "Invalid key"))
 }
+
+@MainActor @Test func inputStallTracksBuffersRatherThanVoiceLevel() {
+  let start = ContinuousClock.now
+  #expect(!LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .milliseconds(1900)))
+  #expect(LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .seconds(2)))
+  let silentBuffer = start + .seconds(5)
+  #expect(
+    !LiveRecorder.stalled(
+      start: start, lastBuffer: silentBuffer, now: silentBuffer + .milliseconds(900)))
+  #expect(
+    LiveRecorder.stalled(start: start, lastBuffer: silentBuffer, now: silentBuffer + .seconds(1)))
+}
+
+@MainActor @Test func liveWaitsForLateTranscript() async throws {
+  var replies = [
+    #"{"serverContent":{"generationComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"আজ meeting"}}}"#,
+    #"{"serverContent":{"turnComplete":true}}"#,
+  ]
+  let words = try await GeminiLive.collect(
+    {
+      guard !replies.isEmpty else { throw CancellationError() }
+      return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(replies.removeFirst().utf8))
+    }, usage: nil)
+  #expect(words == "আজ meeting")
+}
+
+@MainActor @Test func liveFailureHidesServerDetails() async {
+  let socket = FakeSocket(rejection: #"{"error":{"message":"private request details","code":400}}"#)
+  let live = GeminiLive(socket: socket)
+  let text = await live.finish()
+  #expect(text == nil)
+  #expect(live.failure == "Google rejected the Live request.")
+}
