@@ -55,6 +55,8 @@ extension URLSessionWebSocketTask: LiveSocket {
     struct Content: Decodable {
       struct Transcript: Decodable { let text: String? }
       let inputTranscription: Transcript?
+      let interimInputTranscription: Transcript?
+      let interrupted: Bool?
       let turnComplete: Bool?
       let generationComplete: Bool?
     }
@@ -64,7 +66,11 @@ extension URLSessionWebSocketTask: LiveSocket {
     let serverContent: Content?
   }
 
-  private let socket: any LiveSocket
+  @MainActor private final class Connection {
+    var socket: any LiveSocket
+    init(_ socket: any LiveSocket) { self.socket = socket }
+  }
+  private let connection: Connection
   private let input: AsyncStream<Data>.Continuation
   private let result: Task<String, Error>
   private var deadline: Task<Void, Never>?
@@ -77,44 +83,48 @@ extension URLSessionWebSocketTask: LiveSocket {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     )!
     url.queryItems = [URLQueryItem(name: "key", value: key)]
+    let endpoint = url.url!
     self.init(
-      socket: URLSession.shared.webSocketTask(with: url.url!), probe: probe,
+      socket: URLSession.shared.webSocketTask(with: endpoint), probe: probe,
       started: started, usage: probe ? nil : .shared,
-      dictionary: probe ? "" : GeminiSpeech.vocabulary)
+      dictionary: probe ? "" : GeminiSpeech.vocabulary,
+      reconnect: { URLSession.shared.webSocketTask(with: endpoint) })
   }
 
   init(
     socket: any LiveSocket, probe: Bool = false, started: Date = Date(), usage: UsageStore? = nil,
-    dictionary: String = "", quota: QuotaPause? = nil
+    dictionary: String = "", quota: QuotaPause? = nil, reconnect: (() -> any LiveSocket)? = nil
   ) {
-    self.socket = socket
+    let link = Connection(socket)
+    self.connection = link
     let gate = quota ?? QuotaPause.shared
     let (stream, input) = AsyncStream<Data>.makeStream()
     self.input = input
     let language = SpeechLanguage.saved
     let config = Self.setup(language: language, dictionary: dictionary)
+    let setupDeadline = ContinuousClock.now + .seconds(8)
     let setupTimeout = Task {
       try? await sleepMS(8000)
-      if !Task.isCancelled { socket.cancel(with: .goingAway, reason: nil) }
+      if !Task.isCancelled { link.socket.cancel(with: .goingAway, reason: nil) }
     }
     result = Task {
       defer {
-        gate.check(code: socket.rejectionCode, detail: socket.rejectionReason)
+        gate.check(code: link.socket.rejectionCode, detail: link.socket.rejectionReason)
         usage?.save()
         setupTimeout.cancel()
         input.finish()
-        socket.cancel(with: .normalClosure, reason: nil)
+        link.socket.cancel(with: .normalClosure, reason: nil)
       }
       @MainActor func send(_ json: [String: Any]) async throws {
         guard !gate.paused else { throw HarkError(QuotaPause.message) }
         let bytes = try JSONSerialization.data(withJSONObject: json)
-        try await socket.send(.string(String(decoding: bytes, as: UTF8.self)))
+        try await link.socket.send(.string(String(decoding: bytes, as: UTF8.self)))
       }
       @MainActor @Sendable func receive() async throws -> Reply {
         let data: Data
         let message: URLSessionWebSocketTask.Message
-        do { message = try await socket.receive() } catch {
-          gate.check(code: socket.rejectionCode, detail: socket.rejectionReason)
+        do { message = try await link.socket.receive() } catch {
+          gate.check(code: link.socket.rejectionCode, detail: link.socket.rejectionReason)
           throw error
         }
         switch message {
@@ -131,15 +141,38 @@ extension URLSessionWebSocketTask: LiveSocket {
         }
         return reply
       }
-      guard !gate.paused else { throw HarkError(QuotaPause.message) }
-      socket.resume()
-      try await send(config)
-      guard try await receive().setupComplete != nil else { throw HarkError("Live setup failed") }
+      // Only the handshake can be repeated. Audio remains buffered until it succeeds.
+      for attempt in 0...1 {
+        try Task.checkCancellation()
+        guard !gate.paused else { throw HarkError(QuotaPause.message) }
+        do {
+          link.socket.resume()
+          try await send(config)
+          while true {
+            let reply = try await receive()
+            if reply.setupComplete != nil { break }
+            guard reply.usageMetadata != nil else { throw HarkError("Live setup failed") }
+          }
+          break
+        } catch {
+          let code = link.socket.rejectionCode
+          let blocked = gate.check(code: code, detail: link.socket.rejectionReason)
+          guard attempt == 0, !probe, !blocked, !Task.isCancelled, let reconnect,
+            Self.transientHandshake(error, code: code)
+          else { throw error }
+          link.socket.cancel(with: .goingAway, reason: nil)
+          try await sleepMS(150)
+          try Task.checkCancellation()
+          guard ContinuousClock.now < setupDeadline else { throw URLError(.timedOut) }
+          link.socket = reconnect()
+        }
+      }
       setupTimeout.cancel()
       if probe { return "Connected to " + Self.model }
       try await send(["realtimeInput": ["activityStart": [:] as [String: String]]])
+      let activeSocket = link.socket
       async let transcript = Self.collect(receive, usage: usage) {
-        socket.cancel(with: .normalClosure, reason: nil)
+        activeSocket.cancel(with: .normalClosure, reason: nil)
       }
       for await chunk in stream {
         try Task.checkCancellation()
@@ -158,33 +191,53 @@ extension URLSessionWebSocketTask: LiveSocket {
     }
   }
 
+  private static func transientHandshake(_ error: Error, code: Int?) -> Bool {
+    if let code, code >= 400 { return [502, 503, 504].contains(code) }
+    guard let urlError = error as? URLError else { return false }
+    return [.networkConnectionLost, .cannotConnectToHost, .timedOut].contains(urlError.code)
+  }
+
   static func collect(
     _ receive: () async throws -> Reply, usage: UsageStore?,
-    closeEmptyTurn: @escaping @Sendable () -> Void = {}
+    closeTurn: @escaping @Sendable () -> Void = {}
   ) async throws -> String {
     var words = [String]()
+    var pendingSpeech = false
+    var completionSeen = false
+    var expired = false
     var grace: Task<Void, Never>?
     defer { grace?.cancel() }
     while true {
       let reply: Reply
       do { reply = try await receive() } catch {
-        if grace != nil { throw HarkError("Gemini returned no speech for this clip.") }
-        throw error
+        guard expired, !Task.isCancelled else { throw error }
+        if pendingSpeech { throw HarkError("Gemini did not finalize the last phrase.") }
+        guard !words.isEmpty else { throw HarkError("Gemini returned no speech for this clip.") }
+        return words.joined(separator: " ")
       }
       if let prompt = reply.usageMetadata?.promptTokenCount { usage?.save(prompt: prompt) }
       guard let content = reply.serverContent else { continue }
-      if let text = content.inputTranscription?.text?.trimmed, !text.isEmpty { words.append(text) }
-      // Google delivers input transcription independently from both completion events.
-      if !words.isEmpty
-        && (grace != nil || content.turnComplete == true || content.generationComplete == true)
-      {
-        return words.joined(separator: " ")
+      if content.interrupted == true { throw HarkError("Gemini interrupted the transcription.") }
+      if content.interimInputTranscription?.text?.trimmed.isEmpty == false { pendingSpeech = true }
+      if let text = content.inputTranscription?.text?.trimmed, !text.isEmpty {
+        words.append(text)
+        pendingSpeech = false
       }
-      if content.turnComplete == true && grace == nil {
-        grace = Task {
-          do { try await sleepMS(1200) } catch { return }
-          closeEmptyTurn()
-        }
+      // Google delivers input transcription independently from both completion events.
+      if content.generationComplete == true || content.turnComplete == true {
+        completionSeen = true
+      }
+      guard completionSeen else { continue }
+      let hasFinal = !words.isEmpty && !pendingSpeech
+      if hasFinal && content.turnComplete == true { return words.joined(separator: " ") }
+      // Allow additional late fragments to arrive. A disconnected socket is not a
+      // successful completion unless we closed it ourselves after the grace period.
+      grace?.cancel()
+      grace = Task {
+        do { try await sleepMS(hasFinal ? 120 : 1200) } catch { return }
+        guard !Task.isCancelled else { return }
+        expired = true
+        closeTurn()
       }
     }
   }
@@ -204,7 +257,7 @@ extension URLSessionWebSocketTask: LiveSocket {
   func cancel() {
     deadline?.cancel()
     input.finish()
-    socket.cancel(with: .goingAway, reason: nil)
+    connection.socket.cancel(with: .goingAway, reason: nil)
     result.cancel()
   }
 

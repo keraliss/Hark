@@ -224,16 +224,21 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
 }
 
 @MainActor @Test func lateSpeechAfterTurnCompleteIsNotLost() async throws {
-  var replies = [
+  let replies = [
     #"{"serverContent":{"turnComplete":true}}"#,
     #"{"serverContent":{"inputTranscription":{}}}"#,
     #"{"serverContent":{"inputTranscription":{"text":"late text"}}}"#,
   ]
+  let (stream, feed) = AsyncStream<String>.makeStream()
+  for event in replies { feed.yield(event) }
   let words = try await GeminiLive.collect(
     {
-      guard !replies.isEmpty else { throw CancellationError() }
-      return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(replies.removeFirst().utf8))
-    }, usage: nil)
+      for await event in stream {
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+      }
+      throw CancellationError()
+    }, usage: nil
+  ) { feed.finish() }
   #expect(words == "late text")
 }
 
@@ -252,7 +257,7 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
     ) { continuation.finish() }
     Issue.record("Unexpected transcript")
   } catch {
-    #expect(error as? HarkError == HarkError("Gemini returned no speech for this clip."))
+    #expect(error as? HarkError == HarkError("Gemini did not finalize the last phrase."))
   }
 }
 
@@ -286,4 +291,69 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   buffer.floatChannelData?[0].update(repeating: 0, count: 1600)
   #expect(try LivePCM(original).convert(buffer) == nil)
   #expect(try LivePCM(headset).convert(buffer)?.count == 3200)
+}
+
+@MainActor @Test func transientSetupFailureSendsAudioOnlyOnSecondConnection() async {
+  let first = FakeSocket(code: 503)
+  let next = FakeSocket()
+  let session = GeminiLive(socket: first, reconnect: { next })
+  session.append(Data([1, 2]))
+  let result = await session.finish()
+  #expect(result == "আজ meeting আছে।")
+  #expect(first.sent.count == 1)
+  #expect(next.sent.filter { $0.contains("AQI=") }.count == 1)
+}
+
+@MainActor @Test func setupRetryIsBoundedAndSkipsAuthenticationErrors() async {
+  for code in [403, 503] {
+    var attempts = 0
+    let session = GeminiLive(
+      socket: FakeSocket(code: code),
+      reconnect: {
+        attempts += 1
+        return FakeSocket(code: 503)
+      })
+    let result = await session.finish()
+    #expect(result == nil)
+    #expect(attempts == (code == 503 ? 1 : 0))
+  }
+}
+
+@MainActor @Test func finalWordsAfterGenerationAreIncluded() async throws {
+  let replies = [
+    #"{"serverContent":{"inputTranscription":{"text":"আজ"}}}"#,
+    #"{"serverContent":{"generationComplete":true}}"#,
+    #"{"serverContent":{"interimInputTranscription":{"text":"wrong"}}}"#,
+    #"{"serverContent":{"turnComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"meeting"}}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"আছে।"}}}"#,
+  ]
+  let (stream, feed) = AsyncStream<String>.makeStream()
+  for event in replies { feed.yield(event) }
+  let text = try await GeminiLive.collect(
+    {
+      for await event in stream {
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+      }
+      throw CancellationError()
+    }, usage: nil
+  ) { feed.finish() }
+  #expect(text == "আজ meeting আছে।")
+}
+
+@MainActor @Test func networkLossCannotFinalizePartialText() async {
+  var delivered = false
+  do {
+    _ = try await GeminiLive.collect(
+      {
+        if delivered { throw URLError(.networkConnectionLost) }
+        delivered = true
+        let json =
+          #"{"serverContent":{"inputTranscription":{"text":"partial"},"generationComplete":true}}"#
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(json.utf8))
+      }, usage: nil)
+    Issue.record("Disconnected socket produced partial text")
+  } catch {
+    #expect((error as? URLError)?.code == .networkConnectionLost)
+  }
 }
