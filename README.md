@@ -10,7 +10,7 @@ With the Swift 6.2 or newer toolchain installed, run these commands from this di
 * Run `Support/build-app` to create `.build/Hark.app`.
 * Run `Support/Install-Hark.command` to build, replace the installed Hark in Applications and open it. Finish any pending dictation first. An existing Hark is backed up in .build. Set HARK_SIGN_IDENTITY to a local signing identity to keep permissions stable across builds.
 
-In Settings, save a Google AI Studio key and grant microphone and Accessibility access. macOS may ask for permissions again after a rebuild. This version shares its bundle identifier, history and key with the previous Hark. Quit it before running this app.
+In Settings, save a Google AI Studio key and grant microphone access. The floating mic and menu bar work without Accessibility. Each completed segment replaces the clipboard with the accumulated transcript. Paste once with ⌘V after stopping. macOS may ask for permissions again after a rebuild. This version shares its bundle identifier, history and key with the previous Hark. Quit it before running this app.
 
 Once setup is complete, Hark starts in the menu bar without opening a window or showing a Dock icon. Closing the window keeps the floating microphone and dictation shortcuts available. Click the waveform (microphone while recording) in the menu bar to open Hark, start or stop dictation, or choose **Quit Hark** to exit.
 
@@ -18,7 +18,7 @@ Once setup is complete, Hark starts in the menu bar without opening a window or 
 
 Live streams 16 kHz mono audio while you speak. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
 
-Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Retry explicitly sends them through the standard Gemini models.
+Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Enable **Retry Live failures automatically** to resend failed speech clips to standard Gemini once before delivery. This is off by default because additional requests can incur charges. Quota pauses, explicit rejections and cancellations skip recovery. History still offers manual retry.
 
 Home estimates Live audio input at 25 tokens per second sent from this Mac. The bar compares the last 60 seconds with the published free tier of 50,000 input tokens per minute. Latest groups pauses in one dictation. Today resets at local midnight. Neither includes vocabulary overhead, standard retries or other clients. Google’s last reported input count, when available, is shown separately. Use Project limits for your actual tier.
 
@@ -30,16 +30,17 @@ When Google reports a rate limit, exhausted quota or billing issue, Hark pauses 
 
 ## Dictate
 
-* Focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.
+* Optional Input Monitoring enables passive modifier shortcuts without automatic paste. Hark listens for modifier changes only in this mode and cannot suppress the Globe action.
+* Optional automatic paste requires system-wide Accessibility (System & App Protection Override on macOS 27) and event posting. Per-app grants alone keep Hark in copy mode. With automatic paste, focus a text field, hold fn while speaking and release to paste. Settings also offers left Control or left Option.
 * If double-Fn also starts Apple Dictation, open System Settings → Keyboard, choose Do Nothing for the Globe key and change the Dictation shortcut. Alternatively, select left Control in Hark.
-* Double-tap the shortcut or click the floating black bar for continuous dictation. Tap once or click Stop to finish. Escape cancels pending insertion.
+* Double-tap the shortcut or click the floating black bar for continuous dictation. Tap once or click Stop to finish. Escape cancels pending insertion in automatic paste mode.
 * Search History to copy text, retry failed recordings or reveal them in Finder. Dictionary accepts up to 80 spelling hints.
 
 ## Data
 
-Google Gemini receives dictation audio, language instructions, spelling hints and, for standard dictation, the foreground app name. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
+Google Gemini receives dictation audio, language instructions and spelling hints. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
 
-The key, history of 100 entries and failed recordings are stored in ~/Library/Application Support/Hark. Hark uses the clipboard for paste. Text stays on the clipboard if Hark cannot identify a text field. Removing failed entries deletes the associated audio. See LICENSE and NOTICES.md for attribution.
+The key, history of 100 entries and failed recordings are stored in ~/Library/Application Support/Hark. Manual copy replaces the clipboard without reading it. Automatic paste temporarily reads existing clipboard contents to restore them when possible. Text stays on the clipboard if Hark cannot identify a text field. Removing failed entries deletes the associated audio. See LICENSE and NOTICES.md for attribution.
 
 ## Beta release preview
 

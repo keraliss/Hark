@@ -8,13 +8,23 @@ import HarkCore
   @Published private(set) var pending = 0
   @Published var notice = ""
   @Published var configured = GeminiSpeech.installed
-  @Published var trusted = AXIsProcessTrusted()
+  @Published var access = DictationAccess.current
+  private var manual = ManualTranscript()
   @Published var mic = AVCaptureDevice.authorizationStatus(for: .audio)
   @Published var key = DictationKey.saved { didSet { DictationKey.saved = key } }
   let history: DictationHistory
   let transcriber = GeminiSpeech()
   let meter = VoiceMeter()
   private var live: LiveRecorder?
+  private var pausedInput: AVAudioEngine?
+  private var expireInput: Task<Void, Never>?
+
+  private func takeInput() -> AVAudioEngine? {
+    expireInput?.cancel()
+    expireInput = nil
+    defer { pausedInput = nil }
+    return pausedInput
+  }
   private var inFlight: [UUID: [Part]] = [:]
   private let recorder = DictationRecorder()
   private var hide: Task<Void, Never>?
@@ -28,7 +38,7 @@ import HarkCore
     let task: Task<(String?, String?, String), Never>
   }
   private var parts: [Part] = []
-  var ready: Bool { configured && trusted && mic == .authorized }
+  var ready: Bool { configured && mic == .authorized }
   var active: Bool { mode != .idle }
   var busy: Bool { pending > 0 || tail != nil }
 
@@ -63,7 +73,6 @@ import HarkCore
     if tail != nil { finishTail() }
     guard !QuotaPause.shared.paused else { return notify(QuotaPause.message) }
     guard configured else { return notify("Add your Gemini key in Hark settings.") }
-    guard AXIsProcessTrusted() else { return notify("Allow Accessibility in Hark settings.") }
     notice = ""
     mode = next
     token = UUID()
@@ -78,16 +87,18 @@ import HarkCore
       }
       do {
         if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
-          let capture = LiveRecorder(key: key, continuous: next == .continuous)
+          let capture = LiveRecorder(
+            key: key, continuous: next == .continuous,
+            engine: takeInput() ?? AVAudioEngine())
+          capture.onListening = { [weak self] listening in
+            if listening { self?.meter.start() } else { self?.meter.stop() }
+          }
           capture.onLevel = recorder.onLevel
           capture.onFailure = { [weak self, weak capture] reason in
             guard let self, let capture, self.live === capture, self.active else { return }
             // No more samples can arrive. Preserve any pending speech without a fake tail.
             self.stop(interrupted: true)
-            self.notify(
-              self.key.conflictsWithDictation
-                ? "Mic interrupted. Change the macOS double-Fn shortcut in Keyboard settings."
-                : reason)
+            self.notify(reason)
           }
           capture.onSegment = { [weak self] clip, session in
             guard let self else {
@@ -97,15 +108,13 @@ import HarkCore
             let part = Part(
               clip: clip,
               task: Task {
-                let text = await session.finish()
-                return (
-                  text,
-                  text == nil
-                    ? (QuotaPause.shared.paused
-                      ? QuotaPause.message
-                      : "Live transcription failed. Retry with standard Gemini.") : nil,
-                  GeminiLive.model
-                )
+                let enabled = UserDefaults.standard.bool(forKey: "retryLiveAutomatically")
+                return await session.resolve(allowRetry: enabled && clip.hadSpeech) {
+                  let service = GeminiSpeech()
+                  let text = await service.hearAudio(
+                    clip.data, mimeType: clip.mimeType, seconds: clip.duration, singleAttempt: true)
+                  return (text, service.engineTitle)
+                }
               })
             if self.mode == .continuous {
               self.queue([part], continuous: true)
@@ -113,12 +122,12 @@ import HarkCore
               self.parts.append(part)
             }
           }
-          try capture.start()
           live = capture
+          capture.start()
         } else {
           try recorder.start(continuous: next == .continuous)
+          meter.start()
         }
-        meter.start()
       } catch {
         cancel()
         notify(error.localizedDescription)
@@ -157,10 +166,13 @@ import HarkCore
     tail = nil
     meter.stop()
     live?.stop(discard: false)
+    let noBuffers = live?.receivedAudio == false
     live = nil
     if let last = recorder.finish(), last.hadSpeech { parts.append(upload(last)) }
     if !parts.isEmpty {
       queue(parts, continuous: wasContinuous)
+    } else if noBuffers {
+      notify("No microphone input. Check Sound → Input.")
     } else if !wasContinuous {
       notify("No speech heard")
     }
@@ -173,7 +185,16 @@ import HarkCore
       epoch = UUID()
       for batch in inFlight.values { for part in batch { part.task.cancel() } }
     }
-    live?.stop(discard: true)
+    takeInput()?.stop()
+    if all {
+      live?.stop(discard: true)
+    } else if let engine = live?.pauseAfterTap() {
+      pausedInput = engine
+      expireInput = Task { [weak self] in
+        do { try await sleepMS(600) } catch { return }
+        self?.takeInput()?.stop()
+      }
+    }
     live = nil
     tail?.cancel()
     tail = nil
@@ -188,7 +209,6 @@ import HarkCore
 
   private func upload(_ clip: DictationClip) -> Part {
     let service = GeminiSpeech()
-    service.contextApp = NSWorkspace.shared.frontmostApplication?.localizedName
     return Part(
       clip: clip,
       task: Task {
@@ -219,16 +239,31 @@ import HarkCore
           if let words = result.0 {
             if !words.isEmpty { history.record(words, engine: result.2, pasted: false) }
           } else {
+            let retryHint =
+              result.2 == GeminiLive.model && !QuotaPause.shared.paused
+              ? " Retry with standard Gemini." : ""
             history.recordFailed(
-              audioData: part.clip.data, error: result.1 ?? "Request failed", engine: result.2)
+              audioData: part.clip.data, error: (result.1 ?? "Request failed") + retryHint,
+              engine: result.2)
           }
         }
-        return notify(
-          QuotaPause.shared.paused
-            ? QuotaPause.message : "Incomplete dictation. Check History to retry.")
+        if QuotaPause.shared.paused { return notify(QuotaPause.message) }
+        if results.count == 1, results[0].2 == GeminiLive.model, let reason = results[0].1 {
+          return notify(reason + " See History.")
+        }
+        return notify("Incomplete dictation. Check History to retry.")
       }
       guard !text.isEmpty else { return notify("No clear speech heard") }
       let entry = history.record(text, engine: results[0].2, pasted: false)
+      if !DictationAccess.current.autoPaste {
+        let words = manual.append(text, session: session)
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(words, forType: .string) else {
+          return notify("Copy failed. See History.")
+        }
+        return notify(active ? "Clipboard updated. Paste after stopping." : "Copied. Press ⌘V to paste.")
+      }
       if NSApp.isActive {
         history.copy(entry)
         return notify("Copied. Press ⌘V to paste.")

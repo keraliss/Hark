@@ -16,9 +16,11 @@ struct IdlePill: View {
           HStack(spacing: 6) {
             Image(systemName: "mic.fill").foregroundStyle(Color.mint)
             Text("Start")
-            Text(key).font(.system(size: 10, weight: .semibold))
-              .padding(.horizontal, 4).padding(.vertical, 1)
-              .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+            if !key.isEmpty {
+              Text(key).font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+            }
           }
           .font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
         }
@@ -30,7 +32,7 @@ struct IdlePill: View {
     .buttonStyle(.plain)
     .onHover(perform: hover)
     .accessibilityLabel("Microphone off. Start continuous dictation")
-    .help("Click to dictate continuously or hold \(key) for one phrase")
+    .help(key.isEmpty ? "Click to dictate continuously" : "Click to dictate continuously or hold \(key) for one phrase")
     .fixedSize()
   }
 }
@@ -104,13 +106,14 @@ struct RecordingPill: View {
     .environment(\.colorScheme, .dark)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(processing ? "\(title), transcribing" : title)
-    .help(continuous ? "Click or tap \(key) to stop" : "Release \(key) to type")
+    .help(continuous ? "Click to stop" : "Release \(key) to finish")
     .fixedSize()
   }
 }
 
 struct DictationProgress: View {
   let status: String
+  let canCancel: Bool
   var body: some View {
     HStack(spacing: 6) {
       ProgressView().controlSize(.mini).tint(Color.mint)
@@ -120,7 +123,7 @@ struct DictationProgress: View {
     .background(.black, in: Capsule())
     .overlay(Capsule().strokeBorder(.white.opacity(0.2)))
     .environment(\.colorScheme, .dark)
-    .accessibilityHint("Press Escape to cancel")
+    .accessibilityHint(canCancel ? "Press Escape to cancel" : "")
     .fixedSize()
   }
 }

@@ -150,8 +150,6 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   private(set) var lastError: String?
   /// The model that produced the last transcript.
   private(set) var lastModel: String?
-  /// Set by the engine before a request: the app in front, used as a spelling hint.
-  var contextApp: String?
   /// Fast mode tries Flash-Lite first. Quicker, but worse at keeping English words in English inside Bengali speech.
   static var fastSpeech: Bool {
     get { UserDefaults.standard.bool(forKey: "fastSpeech") }
@@ -204,9 +202,6 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
 
   private func userPrompt() -> String {
     var hints: [String] = []
-    if let app = contextApp, !app.isEmpty {
-      hints.append("The text goes into the app \(app.prefix(40)).")
-    }
     let words = Self.vocabulary.split(whereSeparator: { $0 == "," || $0 == "\n" })
       .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(80)
     if !words.isEmpty {
@@ -263,7 +258,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   /// Transcribes AAC (.m4a) or WAV audio, failing over across Gemini models on 404/429/503/timeouts.
   /// Returns "" when Gemini heard no speech, nil on failure (see lastError).
   func hearAudio(
-    _ audioData: Data, mimeType: String, preferFast: Bool? = nil, seconds: Double? = nil
+    _ audioData: Data, mimeType: String, preferFast: Bool? = nil, seconds: Double? = nil, singleAttempt: Bool = false
   ) async -> String? {
     lastError = nil
     guard let apiKey = Self.geminiKey else {
@@ -291,8 +286,8 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     if !available.isEmpty { ladder = available }
 
     var result: Response = .stop("No speech model available.")
-    for model in ladder {
-      result = await Self.request(model: model, apiKey: apiKey, payload: payload, timeout: timeout)
+    for model in ladder.prefix(singleAttempt ? 1 : ladder.count) {
+      result = await Self.request(model: model, apiKey: apiKey, payload: payload, timeout: timeout, singleAttempt: singleAttempt)
       if case .retry = result { continue }
       break
     }
@@ -311,7 +306,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
     let audio, mime, prompt, system: String
   }
 
-  private static func request(model: String, apiKey: String, payload: AudioPayload, timeout: Double)
+  private static func request(model: String, apiKey: String, payload: AudioPayload, timeout: Double, singleAttempt: Bool = false)
     async -> Response
   {
     guard
@@ -327,7 +322,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
       "systemInstruction": ["parts": [["text": payload.system]]],
       "contents": [["role": "user", "parts": parts]],
     ]
-    for thinking in [true, false] {
+    for thinking in [true, false].prefix(singleAttempt ? 1 : 2) {
       guard !Task.isCancelled else { return .stop("Cancelled") }
       guard !QuotaPause.shared.paused else { return .stop(QuotaPause.message) }
       var req = URLRequest(url: url)

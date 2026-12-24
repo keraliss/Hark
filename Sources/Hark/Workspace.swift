@@ -78,6 +78,7 @@ struct Workspace: View {
   @State private var testing = false
   @AppStorage("speechLanguage") var language = SpeechLanguage.banglish.rawValue
   @AppStorage("liveTranscription") var live = GeminiLive.enabled
+  @AppStorage("retryLiveAutomatically") var retryLive = false
   @AppStorage("earlyDictation") var early = true
   @AppStorage("fastSpeech") var fast = false
   @AppStorage("speechVocabulary") var vocabulary = ""
@@ -194,8 +195,9 @@ struct Workspace: View {
         .font(.system(size: 23, weight: .semibold, design: .rounded))
         Text(
           studio.ready
-            ? "Speak naturally in any text field."
-            : "Connect Gemini and allow microphone\nand Accessibility access."
+            ? (studio.access.autoPaste ? "Speak naturally in any text field."
+              : "Stop dictation, then press ⌘V to paste.")
+            : "Connect Gemini and allow microphone access."
         )
         .foregroundStyle(.white.opacity(0.66)).lineSpacing(3)
         Button {
@@ -220,11 +222,13 @@ struct Workspace: View {
   @ViewBuilder var home: some View {
     if !quota.paused { startCard }
     if live { LiveUsageMeter() }
-    HStack(spacing: 18) {
-      hint("Hold", "Release to type", "mic")
-      Divider().frame(height: 34)
-      hint("Double-tap", "Tap once to stop", "waveform")
-    }.surface()
+    if studio.access.shortcuts {
+      HStack(spacing: 18) {
+        hint("Hold", studio.access.autoPaste ? "Release to type" : "Release to copy", "mic")
+        Divider().frame(height: 34)
+        hint("Double-tap", "Tap once to stop", "waveform")
+      }.surface()
+    }
     HStack {
       Text("Recent dictations").font(.system(size: 17, weight: .semibold))
       Spacer()
@@ -395,11 +399,32 @@ struct Workspace: View {
           privacy("Microphone")
         }
       }
-      access("Accessibility for shortcuts and pasting", studio.trusted) {
-        _ = AXIsProcessTrustedWithOptions(
-          [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+      TimelineView(.periodic(from: .now, by: 2)) { _ in
+        HStack {
+          Label(
+            AVCaptureDevice.default(for: .audio)?.localizedName ?? "No input device",
+            systemImage: "mic")
+          Spacer()
+          Button("Sound settings") {
+            NSWorkspace.shared.open(
+              URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
+          }
+        }.font(.callout).foregroundStyle(.secondary)
+      }
+      if !studio.access.autoPaste {
+        Text("Use the floating mic and paste with ⌘V. Each pause updates the clipboard with the full dictation.")
+          .font(.callout).foregroundStyle(.secondary)
+        access("Optional modifier shortcuts", studio.access.listening) {
+          _ = CGRequestListenEventAccess()
+        }
+        Text("Input Monitoring allows keyboard observation. Hark listens only for modifier changes in this mode. macOS still handles Globe.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      access("Optional automatic paste", studio.access.autoPaste) {
         privacy("Accessibility")
       }
+      Text("Automatic paste requires broad control of your Mac. Hark checks focus, saves and restores clipboard contents when possible, and sends ⌘V. Leave this off to paste manually.")
+        .font(.caption).foregroundStyle(.secondary)
     }.surface()
     VStack(alignment: .leading, spacing: 12) {
       HStack {
@@ -455,8 +480,10 @@ struct Workspace: View {
       Divider()
       Toggle("Gemini Transcribe Live 1", isOn: $live).disabled(studio.active || studio.busy)
       if live {
+        Toggle("Retry Live failures automatically", isOn: $retryLive)
+          .disabled(studio.active || studio.busy)
         Text(
-          "Streams audio to Google while you speak. Only final text is pasted. History retries use the standard Gemini models."
+          "Live streams audio to Google. Automatic retry resends a failed speech clip once to standard Gemini and delivers the result normally. This uses extra quota and may incur charges."
         ).font(.callout).foregroundStyle(.secondary)
       } else {
         HStack {
@@ -493,7 +520,7 @@ struct Workspace: View {
   let history = DictationHistory(fileURL: scratch.appendingPathComponent("demo.json"))
   let studio = Studio(history: history)
   studio.configured = true
-  studio.trusted = true
+  studio.access = DictationAccess(fullAccess: true, posting: true, listening: false)
   studio.mic = .authorized
   history.record("আজকের meeting-এর notes আমি বিকেলে পাঠিয়ে দেব।", engine: "Gemini")
   history.record("Let's move the design review to Thursday morning.", engine: "Gemini")

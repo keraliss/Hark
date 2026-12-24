@@ -10,7 +10,7 @@ final class LivePCM {
   private var finished = false
 
   func install(on node: AVAudioInputNode, deliver: @escaping @MainActor (Bool) -> Void) {
-    node.installTap(onBus: 0, bufferSize: 2048, format: converter.inputFormat) { [self] buffer, _ in
+    node.installTap(onBus: 0, bufferSize: 2048, format: nil) { [self] buffer, _ in
       guard buffer.frameLength > 0 else { return }
       let success = lock.withLock {
         guard !finished, let data = convert(buffer) else { return false }
@@ -44,6 +44,8 @@ final class LivePCM {
   }
 
   func convert(_ input: AVAudioPCMBuffer?) -> Data? {
+    // A Bluetooth route switch can change the tap format before the notification.
+    if let input, !input.format.isEqual(converter.inputFormat) { return nil }
     let capacity =
       input.map { ceil(Double($0.frameLength) * 16000 / $0.format.sampleRate) + 64 } ?? 4096
     guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(capacity))
@@ -68,7 +70,11 @@ final class LivePCM {
 }
 
 @MainActor final class LiveRecorder {
-  private var engine = AVAudioEngine()
+  private var engine: AVAudioEngine
+  private var watch: Task<Void, Never>?
+  private var lastBuffer: ContinuousClock.Instant?
+  private(set) var receivedAudio = false
+  var onListening: (Bool) -> Void = { _ in }
   private let recovery = InputRecovery()
   private var source: LivePCM?
   private var session: GeminiLive?
@@ -84,7 +90,8 @@ final class LivePCM {
   var onSegment: (DictationClip, GeminiLive) -> Void = { _, _ in }
   var onFailure: (String) -> Void = { _ in }
 
-  init(key: String, continuous: Bool) {
+  init(key: String, continuous: Bool, engine: AVAudioEngine = AVAudioEngine()) {
+    self.engine = engine
     self.key = key
     self.continuous = continuous
   }
@@ -95,9 +102,9 @@ final class LivePCM {
       builtIn: transport == Int32(kAudioDeviceTransportTypeBuiltIn), quiet: quiet)
   }
 
-  func start() throws {
-    try attachInput()
+  func start() {
     running = true
+    do { try attachInput() } catch { recover(error.localizedDescription) }
   }
 
   private func attachInput() throws {
@@ -111,15 +118,42 @@ final class LivePCM {
         self.recover("Microphone format changed. Check the selected input.")
         return
       }
-      self.consume(converter.take())
+      let data = converter.take()
+      guard !data.isEmpty else { return }
+      if self.lastBuffer == nil { self.onListening(true) }
+      self.recovery.receivedBuffer(at: .now)
+      self.lastBuffer = .now
+      self.receivedAudio = true
+      self.consume(data)
     }
     NotificationCenter.default.addObserver(
       self, selector: #selector(configurationChanged),
       name: .AVAudioEngineConfigurationChange, object: engine)
+    lastBuffer = nil
     do { try engine.start() } catch {
       detachInput(discard: true)
       throw error
     }
+    // An engine may report isRunning without delivering any buffers.
+    watch = Task { [weak self] in
+      let start = ContinuousClock.now
+      while !Task.isCancelled {
+        do { try await sleepMS(250) } catch { return }
+        guard let self, self.source === converter else { return }
+        if Self.stalled(start: start, lastBuffer: self.lastBuffer, now: .now) {
+          self.recover("No audio from the microphone. Check Sound → Input.")
+          return
+        }
+      }
+    }
+  }
+
+  static func stalled(
+    start: ContinuousClock.Instant, lastBuffer: ContinuousClock.Instant?,
+    now: ContinuousClock.Instant
+  ) -> Bool {
+    if let lastBuffer { return lastBuffer.duration(to: now) >= .seconds(1) }
+    return start.duration(to: now) >= .seconds(2)
   }
 
   @objc nonisolated private func configurationChanged(_ notification: Notification) {
@@ -133,13 +167,16 @@ final class LivePCM {
   private func recover(_ reason: String) {
     guard running else { return }
     recovery.interrupt(
-      disconnect: { detachInput(discard: false) },
+      disconnect: {
+        onListening(false)
+        detachInput(discard: false)
+      },
       reconnect: { [weak self] in
         guard let self, self.running else { return }
         self.engine = AVAudioEngine()
-        do { try self.attachInput() } catch { self.onFailure(error.localizedDescription) }
+        try self.attachInput()
       },
-      failed: { onFailure(reason) })
+      failed: { [weak self] in self?.onFailure(reason) })
   }
 
   func prepareToStop() {
@@ -202,36 +239,85 @@ final class LivePCM {
     if discard { session?.cancel() } else { emit() }
   }
 
-  private func detachInput(discard: Bool) {
+  // A short tap is not dictation. Release the tap and all audio, retaining only
+  // the paused engine for a possible second press.
+  func pauseAfterTap() -> AVAudioEngine? {
+    guard running, source != nil, engine.isRunning else {
+      stop(discard: true)
+      return nil
+    }
+    prepareToStop()
+    running = false
+    session?.cancel()
+    detachInput(discard: true, pause: true)
+    return engine
+  }
+
+  private func detachInput(discard: Bool, pause: Bool = false) {
+    watch?.cancel()
+    watch = nil
     guard let source else { return }
     self.source = nil
     NotificationCenter.default.removeObserver(self)
-    engine.stop()
+    if pause { engine.pause() } else { engine.stop() }
     engine.inputNode.removeTap(onBus: 0)
     if !discard { consume(source.take(final: true)) }
   }
 }
 
-/// One recovery per recording. Ignore duplicate route notifications during the restart.
+/// Bound retries during one route change. A later switch gets a fresh budget.
 @MainActor final class InputRecovery {
   private enum State { case ready, waiting, retried, stopped }
   private var state = State.ready
   private var restart: Task<Void, Never>?
 
-  func interrupt(disconnect: () -> Void, reconnect: @escaping () -> Void, failed: () -> Void) {
+  private var attempts = 0
+  private var stableSince: ContinuousClock.Instant?
+
+  func receivedBuffer(at time: ContinuousClock.Instant) {
+    guard state == .retried else { return }
+    if let stableSince {
+      if stableSince.duration(to: time) >= .seconds(2) {
+        attempts = 0
+        state = .ready
+      }
+    } else {
+      stableSince = time
+    }
+  }
+
+  func interrupt(
+    disconnect: () -> Void, reconnect: @escaping () throws -> Void,
+    failed: @escaping () -> Void
+  ) {
     switch state {
     case .waiting, .stopped: return
-    case .retried:
-      state = .stopped
-      failed()
-    case .ready:
+    case .ready, .retried:
+      // A successful engine.start() does not guarantee that buffers will arrive.
+      guard attempts < 3 else {
+        state = .stopped
+        failed()
+        return
+      }
       state = .waiting
       disconnect()
+      stableSince = nil
+      let delays = [250, 500, 1000].dropFirst(attempts)
       restart = Task { [weak self] in
-        do { try await sleepMS(250) } catch { return }
+        // Headsets may temporarily expose zero channels while switching audio profiles.
+        for delay in delays {
+          do { try await sleepMS(delay) } catch { return }
+          guard let self, self.state == .waiting else { return }
+          do {
+            self.attempts += 1
+            try reconnect()
+            self.state = .retried
+            return
+          } catch { continue }
+        }
         guard let self, self.state == .waiting else { return }
-        self.state = .retried
-        reconnect()
+        self.state = .stopped
+        failed()
       }
     }
   }

@@ -8,7 +8,9 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   let rejectionCode: Int?
   let rejectionReason: String?
   let rejection: String?
-  init(code: Int? = nil, reason: String? = nil, rejection: String? = nil) {
+  let dropAfterAudio: Bool
+  init(code: Int? = nil, reason: String? = nil, rejection: String? = nil, dropAfterAudio: Bool = false) {
+    self.dropAfterAudio = dropAfterAudio
     self.rejectionCode = code
     self.rejectionReason = reason
     self.rejection = rejection
@@ -31,6 +33,11 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
       return
     }
     if json.contains("setup") { feed.yield(#"{"setupComplete":{}}"#) }
+    if dropAfterAudio && json.contains("AQI=") {
+      feed.yield(#"{"serverContent":{"inputTranscription":{"text":"partial"}}}"#)
+      feed.finish()
+      return
+    }
     if json.contains("activityEnd") {
       feed.yield(#"{"serverContent":{"interimInputTranscription":{"text":"discard"}}}"#)
       feed.yield(#"{"serverContent":{"inputTranscription":{"text":"আজ"}}}"#)
@@ -40,6 +47,7 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   }
   func receive() async throws -> URLSessionWebSocketTask.Message {
     for await event in events { return .data(Data(event.utf8)) }
+    if dropAfterAudio { throw URLError(.networkConnectionLost) }
     throw CancellationError()
   }
 }
@@ -134,7 +142,7 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(restored.today(at: start.addingTimeInterval(90000)) == 0)
 }
 
-@MainActor @Test func routeChangeRetriesOnceAndIgnoresDuplicateNotifications() async throws {
+@MainActor @Test func stalledRestartsShareOneBudgetAndIgnoreDuplicateNotifications() async throws {
   let recovery = InputRecovery()
   var events: [String] = []
   func interrupt() {
@@ -150,7 +158,13 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(events == ["detach", "restart"])
   interrupt()
   interrupt()
-  #expect(events == ["detach", "restart", "failed"])
+  try await sleepMS(650)
+  #expect(events == ["detach", "restart", "detach", "restart"])
+  interrupt()
+  try await sleepMS(1150)
+  interrupt()
+  interrupt()
+  #expect(events == ["detach", "restart", "detach", "restart", "detach", "restart", "failed"])
 }
 
 @MainActor @Test func stoppedRecordingCannotReopenMicrophone() async throws {
@@ -187,4 +201,234 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   }
   #expect(!gate.check(code: 503, detail: "Service unavailable"))
   #expect(!gate.check(code: 403, detail: "Invalid key"))
+}
+
+@MainActor @Test func inputStallTracksBuffersRatherThanVoiceLevel() {
+  let start = ContinuousClock.now
+  #expect(!LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .milliseconds(1900)))
+  #expect(LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .seconds(2)))
+  let silentBuffer = start + .seconds(5)
+  #expect(
+    !LiveRecorder.stalled(
+      start: start, lastBuffer: silentBuffer, now: silentBuffer + .milliseconds(900)))
+  #expect(
+    LiveRecorder.stalled(start: start, lastBuffer: silentBuffer, now: silentBuffer + .seconds(1)))
+}
+
+@MainActor @Test func liveWaitsForLateTranscript() async throws {
+  var replies = [
+    #"{"serverContent":{"generationComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"আজ meeting"}}}"#,
+    #"{"serverContent":{"turnComplete":true}}"#,
+  ]
+  let words = try await GeminiLive.collect(
+    {
+      guard !replies.isEmpty else { throw CancellationError() }
+      return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(replies.removeFirst().utf8))
+    }, usage: nil)
+  #expect(words == "আজ meeting")
+}
+
+@MainActor @Test func liveFailureHidesServerDetails() async {
+  let socket = FakeSocket(rejection: #"{"error":{"message":"private request details","code":400}}"#)
+  let live = GeminiLive(socket: socket)
+  let text = await live.finish()
+  #expect(text == nil)
+  #expect(live.failure == "Google rejected the Live request.")
+}
+
+@MainActor @Test func lateSpeechAfterTurnCompleteIsNotLost() async throws {
+  let replies = [
+    #"{"serverContent":{"turnComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{}}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"late text"}}}"#,
+  ]
+  let (stream, feed) = AsyncStream<String>.makeStream()
+  for event in replies { feed.yield(event) }
+  let words = try await GeminiLive.collect(
+    {
+      for await event in stream {
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+      }
+      throw CancellationError()
+    }, usage: nil
+  ) { feed.finish() }
+  #expect(words == "late text")
+}
+
+@MainActor @Test func emptyTurnStopsWaitingAndDoesNotPasteInterimWords() async {
+  let (stream, continuation) = AsyncStream<String>.makeStream()
+  continuation.yield(
+    #"{"serverContent":{"interimInputTranscription":{"text":"guess"},"turnComplete":true}}"#)
+  do {
+    _ = try await GeminiLive.collect(
+      {
+        for await event in stream {
+          return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+        }
+        throw CancellationError()
+      }, usage: nil
+    ) { continuation.finish() }
+    Issue.record("Unexpected transcript")
+  } catch {
+    #expect(error as? HarkError == HarkError("Gemini did not finalize the last phrase."))
+  }
+}
+
+@MainActor @Test func inputRecoversAfterTransientFailureAndLaterDeviceSwitch() async throws {
+  let recovery = InputRecovery()
+  var attempts = 0
+  func interrupt() {
+    recovery.interrupt(
+      disconnect: {},
+      reconnect: {
+        attempts += 1
+        if attempts == 1 { throw HarkError("No headset channels yet") }
+      }, failed: { Issue.record("Recovery stopped prematurely") })
+  }
+  interrupt()
+  try await sleepMS(950)
+  #expect(attempts == 2)
+  let now = ContinuousClock.now
+  recovery.receivedBuffer(at: now)
+  recovery.receivedBuffer(at: now + .seconds(2))
+  interrupt()
+  try await sleepMS(400)
+  #expect(attempts == 3)
+}
+
+@Test func changingHeadsetFormatRequiresFreshConverter() throws {
+  let original = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+  let headset = try #require(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+  let buffer = try #require(AVAudioPCMBuffer(pcmFormat: headset, frameCapacity: 1600))
+  buffer.frameLength = 1600
+  buffer.floatChannelData?[0].update(repeating: 0, count: 1600)
+  #expect(try LivePCM(original).convert(buffer) == nil)
+  #expect(try LivePCM(headset).convert(buffer)?.count == 3200)
+}
+
+@MainActor @Test func transientSetupFailureSendsAudioOnlyOnSecondConnection() async {
+  let first = FakeSocket(code: 503)
+  let next = FakeSocket()
+  let session = GeminiLive(socket: first, reconnect: { next })
+  session.append(Data([1, 2]))
+  let result = await session.finish()
+  #expect(result == "আজ meeting আছে।")
+  #expect(first.sent.count == 1)
+  #expect(next.sent.filter { $0.contains("AQI=") }.count == 1)
+}
+
+@MainActor @Test func setupRetryIsBoundedAndSkipsAuthenticationErrors() async {
+  for code in [403, 503] {
+    var attempts = 0
+    let session = GeminiLive(
+      socket: FakeSocket(code: code),
+      reconnect: {
+        attempts += 1
+        return FakeSocket(code: 503)
+      })
+    let result = await session.finish()
+    #expect(result == nil)
+    #expect(attempts == (code == 503 ? 1 : 0))
+  }
+}
+
+@MainActor @Test func finalWordsAfterGenerationAreIncluded() async throws {
+  let replies = [
+    #"{"serverContent":{"inputTranscription":{"text":"আজ"}}}"#,
+    #"{"serverContent":{"generationComplete":true}}"#,
+    #"{"serverContent":{"interimInputTranscription":{"text":"wrong"}}}"#,
+    #"{"serverContent":{"turnComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"meeting"}}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"আছে।"}}}"#,
+  ]
+  let (stream, feed) = AsyncStream<String>.makeStream()
+  for event in replies { feed.yield(event) }
+  let text = try await GeminiLive.collect(
+    {
+      for await event in stream {
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+      }
+      throw CancellationError()
+    }, usage: nil
+  ) { feed.finish() }
+  #expect(text == "আজ meeting আছে।")
+}
+
+@MainActor @Test func networkLossCannotFinalizePartialText() async {
+  var delivered = false
+  do {
+    _ = try await GeminiLive.collect(
+      {
+        if delivered { throw URLError(.networkConnectionLost) }
+        delivered = true
+        let json =
+          #"{"serverContent":{"inputTranscription":{"text":"partial"},"generationComplete":true}}"#
+        return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(json.utf8))
+      }, usage: nil)
+    Issue.record("Disconnected socket produced partial text")
+  } catch {
+    #expect((error as? URLError)?.code == .networkConnectionLost)
+  }
+}
+
+@MainActor @Test func failedLiveClipRecoversOnceWithoutReplacingSuccess() async {
+  var calls = 0
+  for code in [nil, 503] as [Int?] {
+    let session = GeminiLive(socket: FakeSocket(code: code))
+    session.append(Data([1, 2]))
+    let result = await session.resolve(allowRetry: true) {
+      calls += 1
+      return ("পরে meeting", "standard")
+    }
+    #expect(result.0 == (code == nil ? "আজ meeting আছে।" : "পরে meeting"))
+    #expect(result.1 == nil)
+    #expect(result.2 == (code == nil ? GeminiLive.model : "standard"))
+  }
+  #expect(calls == 1)
+}
+
+@MainActor @Test func recoveryHonorsPermissionCancellationAndQuota() async throws {
+  let suite = UUID().uuidString
+  let defaults = try #require(UserDefaults(suiteName: suite))
+  defer { defaults.removePersistentDomain(forName: suite) }
+  let gate = QuotaPause(defaults: defaults)
+  for code in [503, 403, 401, 429] {
+    let session = GeminiLive(socket: FakeSocket(code: code), quota: gate)
+    let result = await session.resolve(allowRetry: code != 503) {
+      Issue.record("Unexpected audio retry")
+      return ("unexpected", "standard")
+    }
+    #expect(result.0 == nil)
+  }
+  #expect(gate.paused)
+  gate.resume()
+  let cancelled = GeminiLive(socket: FakeSocket(), quota: gate)
+  cancelled.cancel()
+  _ = await cancelled.resolve(allowRetry: true) {
+    Issue.record("Retried cancelled audio")
+    return (nil, "standard")
+  }
+}
+
+@MainActor @Test func emptyRecoveryKeepsFailedClipEligibleForHistory() async {
+  let session = GeminiLive(socket: FakeSocket(code: 503))
+  let result = await session.resolve(allowRetry: true) { (" ", "standard") }
+  #expect(result.0 == nil)
+  #expect(result.1 != nil)
+}
+
+@MainActor @Test func lostConnectionAfterAudioUsesOnlyCompleteRecovery() async {
+  let socket = FakeSocket(dropAfterAudio: true)
+  let live = GeminiLive(socket: socket)
+  live.append(Data([1, 2]))
+  var attempts = 0
+  let result = await live.resolve(allowRetry: true) {
+    attempts += 1
+    return ("Complete transcript", "standard")
+  }
+  #expect(socket.sent.contains { $0.contains("AQI=") })
+  #expect(live.failure == "Gemini Live connection failed.")
+  #expect(result.0 == "Complete transcript")
+  #expect(attempts == 1)
 }
