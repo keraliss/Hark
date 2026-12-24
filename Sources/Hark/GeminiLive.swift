@@ -53,7 +53,7 @@ extension URLSessionWebSocketTask: LiveSocket {
     }
     let error: Rejection?
     struct Content: Decodable {
-      struct Transcript: Decodable { let text: String }
+      struct Transcript: Decodable { let text: String? }
       let inputTranscription: Transcript?
       let turnComplete: Bool?
       let generationComplete: Bool?
@@ -138,7 +138,9 @@ extension URLSessionWebSocketTask: LiveSocket {
       setupTimeout.cancel()
       if probe { return "Connected to " + Self.model }
       try await send(["realtimeInput": ["activityStart": [:] as [String: String]]])
-      async let transcript = Self.collect(receive, usage: usage)
+      async let transcript = Self.collect(receive, usage: usage) {
+        socket.cancel(with: .normalClosure, reason: nil)
+      }
       for await chunk in stream {
         try Task.checkCancellation()
         try await send([
@@ -156,19 +158,33 @@ extension URLSessionWebSocketTask: LiveSocket {
     }
   }
 
-  static func collect(_ receive: () async throws -> Reply, usage: UsageStore?) async throws
-    -> String
-  {
+  static func collect(
+    _ receive: () async throws -> Reply, usage: UsageStore?,
+    closeEmptyTurn: @escaping @Sendable () -> Void = {}
+  ) async throws -> String {
     var words = [String]()
+    var grace: Task<Void, Never>?
+    defer { grace?.cancel() }
     while true {
-      let reply = try await receive()
+      let reply: Reply
+      do { reply = try await receive() } catch {
+        if grace != nil { throw HarkError("Gemini returned no speech for this clip.") }
+        throw error
+      }
       if let prompt = reply.usageMetadata?.promptTokenCount { usage?.save(prompt: prompt) }
       guard let content = reply.serverContent else { continue }
-      if let text = content.inputTranscription?.text.trimmed, !text.isEmpty { words.append(text) }
-      // Generation may finish before the separate transcription message arrives.
-      if content.turnComplete == true || (content.generationComplete == true && !words.isEmpty) {
-        guard !words.isEmpty else { throw HarkError("No final transcript") }
+      if let text = content.inputTranscription?.text?.trimmed, !text.isEmpty { words.append(text) }
+      // Google delivers input transcription independently from both completion events.
+      if !words.isEmpty
+        && (grace != nil || content.turnComplete == true || content.generationComplete == true)
+      {
         return words.joined(separator: " ")
+      }
+      if content.turnComplete == true && grace == nil {
+        grace = Task {
+          do { try await sleepMS(1200) } catch { return }
+          closeEmptyTurn()
+        }
       }
     }
   }

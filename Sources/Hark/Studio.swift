@@ -117,8 +117,7 @@ import HarkCore
                   text == nil
                     ? (QuotaPause.shared.paused
                       ? QuotaPause.message
-                      : (session.failure ?? "Live transcription failed.")
-                        + " Retry with standard Gemini.") : nil,
+                      : session.failure ?? "Live transcription failed.") : nil,
                   GeminiLive.model
                 )
               })
@@ -246,13 +245,19 @@ import HarkCore
           if let words = result.0 {
             if !words.isEmpty { history.record(words, engine: result.2, pasted: false) }
           } else {
+            let retryHint =
+              result.2 == GeminiLive.model && !QuotaPause.shared.paused
+              ? " Retry with standard Gemini." : ""
             history.recordFailed(
-              audioData: part.clip.data, error: result.1 ?? "Request failed", engine: result.2)
+              audioData: part.clip.data, error: (result.1 ?? "Request failed") + retryHint,
+              engine: result.2)
           }
         }
-        return notify(
-          QuotaPause.shared.paused
-            ? QuotaPause.message : "Incomplete dictation. Check History to retry.")
+        if QuotaPause.shared.paused { return notify(QuotaPause.message) }
+        if results.count == 1, results[0].2 == GeminiLive.model, let reason = results[0].1 {
+          return notify(reason + " See History.")
+        }
+        return notify("Incomplete dictation. Check History to retry.")
       }
       guard !text.isEmpty else { return notify("No clear speech heard") }
       let entry = history.record(text, engine: results[0].2, pasted: false)

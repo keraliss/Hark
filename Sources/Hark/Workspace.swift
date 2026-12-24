@@ -395,6 +395,18 @@ struct Workspace: View {
           privacy("Microphone")
         }
       }
+      TimelineView(.periodic(from: .now, by: 2)) { _ in
+        HStack {
+          Label(
+            AVCaptureDevice.default(for: .audio)?.localizedName ?? "No input device",
+            systemImage: "mic")
+          Spacer()
+          Button("Sound settings") {
+            NSWorkspace.shared.open(
+              URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
+          }
+        }.font(.callout).foregroundStyle(.secondary)
+      }
       access("Accessibility for shortcuts and pasting", studio.trusted) {
         _ = AXIsProcessTrustedWithOptions(
           [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)

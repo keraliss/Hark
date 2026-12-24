@@ -222,3 +222,68 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(text == nil)
   #expect(live.failure == "Google rejected the Live request.")
 }
+
+@MainActor @Test func lateSpeechAfterTurnCompleteIsNotLost() async throws {
+  var replies = [
+    #"{"serverContent":{"turnComplete":true}}"#,
+    #"{"serverContent":{"inputTranscription":{}}}"#,
+    #"{"serverContent":{"inputTranscription":{"text":"late text"}}}"#,
+  ]
+  let words = try await GeminiLive.collect(
+    {
+      guard !replies.isEmpty else { throw CancellationError() }
+      return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(replies.removeFirst().utf8))
+    }, usage: nil)
+  #expect(words == "late text")
+}
+
+@MainActor @Test func emptyTurnStopsWaitingAndDoesNotPasteInterimWords() async {
+  let (stream, continuation) = AsyncStream<String>.makeStream()
+  continuation.yield(
+    #"{"serverContent":{"interimInputTranscription":{"text":"guess"},"turnComplete":true}}"#)
+  do {
+    _ = try await GeminiLive.collect(
+      {
+        for await event in stream {
+          return try JSONDecoder().decode(GeminiLive.Reply.self, from: Data(event.utf8))
+        }
+        throw CancellationError()
+      }, usage: nil
+    ) { continuation.finish() }
+    Issue.record("Unexpected transcript")
+  } catch {
+    #expect(error as? HarkError == HarkError("Gemini returned no speech for this clip."))
+  }
+}
+
+@MainActor @Test func inputRecoversAfterTransientFailureAndLaterDeviceSwitch() async throws {
+  let recovery = InputRecovery()
+  var attempts = 0
+  func interrupt() {
+    recovery.interrupt(
+      disconnect: {},
+      reconnect: {
+        attempts += 1
+        if attempts == 1 { throw HarkError("No headset channels yet") }
+      }, failed: { Issue.record("Recovery stopped prematurely") })
+  }
+  interrupt()
+  try await sleepMS(950)
+  #expect(attempts == 2)
+  let now = ContinuousClock.now
+  recovery.receivedBuffer(at: now)
+  recovery.receivedBuffer(at: now + .seconds(2))
+  interrupt()
+  try await sleepMS(400)
+  #expect(attempts == 3)
+}
+
+@Test func changingHeadsetFormatRequiresFreshConverter() throws {
+  let original = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+  let headset = try #require(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+  let buffer = try #require(AVAudioPCMBuffer(pcmFormat: headset, frameCapacity: 1600))
+  buffer.frameLength = 1600
+  buffer.floatChannelData?[0].update(repeating: 0, count: 1600)
+  #expect(try LivePCM(original).convert(buffer) == nil)
+  #expect(try LivePCM(headset).convert(buffer)?.count == 3200)
+}
