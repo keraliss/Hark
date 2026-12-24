@@ -1,6 +1,11 @@
 #!/bin/zsh
 set -eu
 cd "$(dirname "$0")/.."
+identity=${HARK_SIGN_IDENTITY:-$(git config --local --get hark.signingIdentity 2>/dev/null || true)}
+if [[ -z "$identity" || "$identity" == "-" ]]; then
+    echo "Ad-hoc build. macOS may ask for Accessibility again after installation." >&2
+    identity=-
+fi
 swift build -c release "$@"
 stage=$(mktemp -d .build/package.XXXXXXXX)
 app="$stage/Hark.app"
@@ -8,7 +13,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/Hark "$app/Contents/MacOS/Hark"
 cp Support/Info.plist "$app/Contents/"
 cp Support/Hark.icns Support/LICENSE.* LICENSE NOTICES.md "$app/Contents/Resources/"
-codesign --force --sign "${HARK_SIGN_IDENTITY:--}" "$app"
+codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 if [[ -e .build/Hark.app ]]; then mv .build/Hark.app "$stage/previous.app"; fi
 mv "$app" .build/Hark.app

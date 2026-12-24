@@ -40,3 +40,13 @@ When Google reports a rate limit, exhausted quota or billing issue, Hark pauses 
 Google Gemini receives dictation audio, language instructions, spelling hints and, for standard dictation, the foreground app name. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
 
 The key, history of 100 entries and failed recordings are stored in ~/Library/Application Support/Hark. Hark uses the clipboard for paste. Text stays on the clipboard if Hark cannot identify a text field. Removing failed entries deletes the associated audio. See LICENSE and NOTICES.md for attribution.
+
+## Beta release preview
+
+GitHub Actions checks main after a push and daily. It only reports a candidate in the job summary. It cannot build, publish, notify users or install anything. Run `node --test Tests/beta-plan.test.mjs` and `node Support/beta-plan.mjs` for a local main snapshot without GitHub labels.
+
+Each first-parent change since the last annotated `vX.Y.Z-beta.N` tag counts once. App changes start at 1 point. The highest matching PR label wins. Use `beta:fix` or `beta:performance` for 2, `beta:feature` for 3, and `beta:transcription` for major speech improvements worth 4. Documentation, CI and test-only changes score zero. At 5 points or 14 days since the oldest pending app change, recommend a beta after a 48-hour cooldown. `beta:critical`, `release` or a manual preview bypass the wait when app changes exist.
+
+For repeat local builds, choose an existing code signing identity from `security find-identity -v -p codesigning` and run `git config --local hark.signingIdentity "IDENTITY"` once. HARK_SIGN_IDENTITY takes precedence. Without one, builds remain ad hoc. Transitioning to a stable identity may require granting permissions again. A certificate-signed installation is checked against its previous designated requirement before replacement.
+
+The planned updater will show release notes and offer Skip Version, Later and Update Now. Downloads and installation will require Update Now, even for critical releases.

@@ -29,6 +29,17 @@ fi
 if [[ -e "$app" ]]; then
     [[ ! -L "$app" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == com.keraliss.hark ]] ||
         { echo "Unexpected app at $app. Installation stopped."; exit 1; }
+    # A signed installation should keep satisfying the same designated requirement.
+    signature=$(codesign -dr - "$app" 2>&1) || {
+        echo "Cannot read the installed Hark signature. Installation stopped." >&2
+        exit 1
+    }
+    # Ad-hoc signatures only have an implicit (# designated) per-build hash.
+    requirement=$(printf '%s\n' "$signature" | sed -n 's/^designated => //p')
+    if [[ -n "$requirement" ]] && ! codesign --verify -R="$requirement" "$source_app"; then
+        echo "Signing identity changed. Configure hark.signingIdentity before replacing Hark." >&2
+        exit 1
+    fi
 fi
 
 stage=$(mktemp -d /Applications/.hark-install.XXXXXX)
