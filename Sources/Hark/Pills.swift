@@ -26,7 +26,8 @@ struct IdlePill: View {
         }
       }
       .frame(width: expanded ? 104 : 42, height: expanded ? 26 : 8)
-      .frame(minWidth: 50, minHeight: 20)
+      // Keep a comfortable target above the bar, with the bar itself at the bottom edge.
+      .frame(minWidth: 50, minHeight: 20, alignment: .bottom)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)

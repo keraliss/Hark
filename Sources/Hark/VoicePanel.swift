@@ -26,6 +26,34 @@ private final class VoiceHost: NSHostingView<AnyView> {
     collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
   }
 
+  /// Stay above the Dock on the desktop. In full screen the Dock is hidden, but visibleFrame
+  /// still reserves its space, which would leave the panel over video subtitles.
+  static func area(on screen: NSScreen) -> CGRect {
+    let top = NSScreen.screens.first?.frame.maxY ?? screen.frame.maxY
+    let windows =
+      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] ?? []
+    let frames = windows.compactMap { window -> CGRect? in
+      guard window[kCGWindowLayer as String] as? Int == 0,
+        (window[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+        let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: bounds)
+      else { return nil }
+      // Window bounds count down from the top of the primary screen.
+      return CGRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
+    }
+    return area(screen: screen.frame, visible: screen.visibleFrame, windows: frames)
+  }
+
+  static func area(screen: CGRect, visible: CGRect, windows: [CGRect]) -> CGRect {
+    // A full-screen window may stop below the camera housing at the top.
+    let covered = windows.contains {
+      abs($0.minX - screen.minX) < 1 && abs($0.width - screen.width) < 1
+        && abs($0.minY - screen.minY) < 1 && $0.height >= screen.height * 0.9
+    }
+    return covered ? screen : visible
+  }
+
   func present<V: View>(_ view: V, in area: CGRect) {
     host.rootView = AnyView(view)
     host.invalidateIntrinsicContentSize()
@@ -34,7 +62,7 @@ private final class VoiceHost: NSHostingView<AnyView> {
     let height = max(20, ceil(fit.height))
     setFrame(
       NSRect(
-        x: floor(area.midX - width / 2), y: area.minY + max(12, 26 - height / 2),
+        x: floor(area.midX - width / 2), y: area.minY + 3,
         width: width, height: height), display: true)
     layoutIfNeeded()
     orderFrontRegardless()
