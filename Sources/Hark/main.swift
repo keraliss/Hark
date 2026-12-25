@@ -95,6 +95,11 @@ import SwiftUI
         self?.place()
       }.store(in: &bag)
     }
+    // A window reaches its full-screen size only after the transition ends.
+    center.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+      .debounce(for: .seconds(1), scheduler: DispatchQueue.main).sink { [weak self] _ in
+        self?.place()
+      }.store(in: &bag)
     QuotaPause.shared.$paused.dropFirst().receive(on: DispatchQueue.main).sink {
       [weak self] paused in
       guard let self else { return }
@@ -140,10 +145,10 @@ import SwiftUI
       QuotaPause.shared.paused
       ? "Review Google limits…" : studio.active ? "Stop dictation" : "Start dictation"
     guard
-      let area =
-        (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?
-        .visibleFrame
+      let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        ?? NSScreen.main
     else { return }
+    let area = VoicePanel.area(on: screen)
     panel.ignoresMouseEvents = false
     if studio.active {
       expanded = false
