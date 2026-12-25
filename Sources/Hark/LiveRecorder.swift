@@ -1,51 +1,28 @@
 import AVFoundation
 import CoreAudio
 import HarkCore
+import IOKit
 
-/// Resample on the audio callback queue. Only owned PCM bytes cross into the UI.
+/// Resample to 16 kHz mono. A Bluetooth headset may change its format while recording.
 final class LivePCM {
-  private let converter: AVAudioConverter
-  private let lock = NSLock()
-  private var pending = Data()
-  private var finished = false
-
-  func install(on node: AVAudioInputNode, deliver: @escaping @MainActor (Bool) -> Void) {
-    node.installTap(onBus: 0, bufferSize: 2048, format: nil) { [self] buffer, _ in
-      guard buffer.frameLength > 0 else { return }
-      let success = lock.withLock {
-        guard !finished, let data = convert(buffer) else { return false }
-        pending.append(data)
-        return true
-      }
-      DispatchQueue.main.async { deliver(success) }
-    }
-  }
-
-  func take(final: Bool = false) -> Data {
-    lock.withLock {
-      if final {
-        finished = true
-        if let tail = convert(nil) { pending.append(tail) }
-      }
-      defer { pending = Data() }
-      return pending
-    }
-  }
-
+  private var converter: AVAudioConverter?
   private let format = AVAudioFormat(
     commonFormat: .pcmFormatInt16, sampleRate: 16000,
     channels: 1, interleaved: false)!
 
-  init(_ source: AVAudioFormat) throws {
-    guard source.sampleRate > 0, source.channelCount > 0,
-      let converter = AVAudioConverter(from: source, to: format)
-    else { throw HarkError("Check the microphone input format.") }
-    self.converter = converter
+  /// Pass nil to flush the end of the recording.
+  func convert(_ input: AVAudioPCMBuffer?) -> Data? {
+    guard let input else { return converter.flatMap { run($0, nil) } }
+    var data = Data()
+    if converter?.inputFormat.isEqual(input.format) != true {
+      if let converter, let tail = run(converter, nil) { data = tail }
+      converter = AVAudioConverter(from: input.format, to: format)
+    }
+    guard let converter, let next = run(converter, input) else { return nil }
+    return data + next
   }
 
-  func convert(_ input: AVAudioPCMBuffer?) -> Data? {
-    // A Bluetooth route switch can change the tap format before the notification.
-    if let input, !input.format.isEqual(converter.inputFormat) { return nil }
+  private func run(_ converter: AVAudioConverter, _ input: AVAudioPCMBuffer?) -> Data? {
     let capacity =
       input.map { ceil(Double($0.frameLength) * 16000 / $0.format.sampleRate) + 64 } ?? 4096
     guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(capacity))
@@ -69,14 +46,161 @@ final class LivePCM {
   }
 }
 
+/// Capture only the input. AVAudioEngine also binds the output device, so a Bluetooth headset
+/// switching from music to call mode stops the engine, and restarting it switches the headset back.
+final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+  /// Prefer the Mac's own microphone so a connected headset stays in music mode. A closed lid
+  /// mutes it, and some Macs have none, so fall back to the input chosen in Sound settings.
+  static var device: AVCaptureDevice? {
+    let builtIn = AVCaptureDevice.DiscoverySession(
+      deviceTypes: [.microphone], mediaType: .audio, position: .unspecified
+    ).devices.first(where: isBuiltIn)
+    return (lidClosed ? nil : builtIn) ?? AVCaptureDevice.default(for: .audio)
+  }
+
+  static func isBuiltIn(_ device: AVCaptureDevice) -> Bool {
+    device.transportType == Int32(kAudioDeviceTransportTypeBuiltIn)
+  }
+
+  private static var lidClosed: Bool {
+    let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard root != 0 else { return false }
+    defer { IOObjectRelease(root) }
+    let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, nil, 0)
+    return state?.takeRetainedValue() as? Bool ?? false
+  }
+
+  private let session = AVCaptureSession()
+  // Starting a headset can block for over a second. Keep it off the main thread.
+  private let control = DispatchQueue(label: "com.keraliss.hark.microphone")
+  private let samples = DispatchQueue(label: "com.keraliss.hark.samples")
+  private let lock = NSLock()
+  private var pcm: LivePCM?
+  private var pending = Data()
+  private var deliver: @MainActor () -> Void = {}
+  private var fail: @MainActor (String) -> Void = { _ in }
+
+  override init() {
+    super.init()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(interrupted), name: .AVCaptureSessionRuntimeError, object: session)
+  }
+
+  /// Also adopts a microphone kept open after a tap. Audio from before this call is dropped.
+  func start(
+    deliver: @escaping @MainActor () -> Void, fail: @escaping @MainActor (String) -> Void
+  ) {
+    attach(deliver: deliver, fail: fail)
+    control.async { [self] in
+      guard !session.isRunning else { return }
+      do { try configure() } catch { return report(error.localizedDescription) }
+      session.startRunning()
+      if !session.isRunning { report("Could not start the microphone. Check Sound → Input.") }
+    }
+  }
+
+  func attach(
+    deliver: @escaping @MainActor () -> Void, fail: @escaping @MainActor (String) -> Void
+  ) {
+    lock.withLock {
+      pcm = LivePCM()
+      pending = Data()
+      self.deliver = deliver
+      self.fail = fail
+    }
+  }
+
+  private func configure() throws {
+    guard session.inputs.isEmpty else { return }
+    guard let device = Self.device else {
+      throw HarkError("No microphone found. Check Sound → Input.")
+    }
+    let input = try AVCaptureDeviceInput(device: device)
+    let output = AVCaptureAudioDataOutput()
+    output.setSampleBufferDelegate(self, queue: samples)
+    session.beginConfiguration()
+    defer { session.commitConfiguration() }
+    guard session.canAddInput(input), session.canAddOutput(output) else {
+      throw HarkError("Could not open the microphone. Check Sound → Input.")
+    }
+    session.addInput(input)
+    session.addOutput(output)
+  }
+
+  /// Stop delivering audio and return what has not been taken yet.
+  func detach() -> Data {
+    lock.withLock {
+      if let tail = pcm?.convert(nil) { pending.append(tail) }
+      pcm = nil
+      deliver = {}
+      fail = { _ in }
+      defer { pending = Data() }
+      return pending
+    }
+  }
+
+  func stop() {
+    _ = detach()
+    control.async { [session] in session.stopRunning() }
+  }
+
+  func take() -> Data {
+    lock.withLock {
+      defer { pending = Data() }
+      return pending
+    }
+  }
+
+  func captureOutput(
+    _ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection
+  ) {
+    receive(sample)
+  }
+
+  func receive(_ sample: CMSampleBuffer) {
+    guard let buffer = Self.buffer(sample) else { return }
+    let deliver: (@MainActor () -> Void)? = lock.withLock {
+      guard let data = pcm?.convert(buffer) else { return nil }
+      pending.append(data)
+      return self.deliver
+    }
+    if let deliver { DispatchQueue.main.async { deliver() } }
+  }
+
+  private static func buffer(_ sample: CMSampleBuffer) -> AVAudioPCMBuffer? {
+    let frames = CMSampleBufferGetNumSamples(sample)
+    guard frames > 0, let description = CMSampleBufferGetFormatDescription(sample) else {
+      return nil
+    }
+    let format = AVAudioFormat(cmAudioFormatDescription: description)
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(frames)) else {
+      return nil
+    }
+    buffer.frameLength = UInt32(frames)
+    let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+      sample, at: 0, frameCount: Int32(frames), into: buffer.mutableAudioBufferList)
+    return status == noErr ? buffer : nil
+  }
+
+  @objc private func interrupted(_ notification: Notification) {
+    report("Microphone interrupted. Check your input.")
+  }
+
+  private func report(_ reason: String) {
+    let fail = lock.withLock { self.fail }
+    DispatchQueue.main.async { fail(reason) }
+  }
+}
+
 @MainActor final class LiveRecorder {
-  private var engine: AVAudioEngine
+  private var microphone: Microphone
   private var watch: Task<Void, Never>?
   private var lastBuffer: ContinuousClock.Instant?
   private(set) var receivedAudio = false
   var onListening: (Bool) -> Void = { _ in }
   private let recovery = InputRecovery()
-  private var source: LivePCM?
+  // The microphone delivering audio to this recording, if any.
+  private var source: Microphone?
   private var session: GeminiLive?
   private var pcm = Data()
   private var voiced = 0.0
@@ -90,56 +214,47 @@ final class LivePCM {
   var onSegment: (DictationClip, GeminiLive) -> Void = { _, _ in }
   var onFailure: (String) -> Void = { _ in }
 
-  init(key: String, continuous: Bool, engine: AVAudioEngine = AVAudioEngine()) {
-    self.engine = engine
+  init(key: String, continuous: Bool, microphone: Microphone = Microphone()) {
+    self.microphone = microphone
     self.key = key
     self.continuous = continuous
   }
 
   var tailMS: Int {
-    let transport = AVCaptureDevice.default(for: .audio)?.transportType
-    return SpeechTiming.tailMS(
-      builtIn: transport == Int32(kAudioDeviceTransportTypeBuiltIn), quiet: quiet)
+    SpeechTiming.tailMS(
+      builtIn: Microphone.device.map(Microphone.isBuiltIn) ?? false, quiet: quiet)
   }
 
   func start() {
     running = true
-    do { try attachInput() } catch { recover(error.localizedDescription) }
+    attachInput()
   }
 
-  private func attachInput() throws {
-    let node = engine.inputNode
-    let format = node.outputFormat(forBus: 0)
-    let converter = try LivePCM(format)
-    source = converter
-    converter.install(on: node) { [weak self] success in
-      guard let self, self.running, self.source === converter else { return }
-      guard success else {
-        self.recover("Microphone format changed. Check the selected input.")
-        return
-      }
-      let data = converter.take()
-      guard !data.isEmpty else { return }
-      if self.lastBuffer == nil { self.onListening(true) }
-      self.recovery.receivedBuffer(at: .now)
-      self.lastBuffer = .now
-      self.receivedAudio = true
-      self.consume(data)
-    }
-    NotificationCenter.default.addObserver(
-      self, selector: #selector(configurationChanged),
-      name: .AVAudioEngineConfigurationChange, object: engine)
+  private func attachInput() {
+    let current = microphone
+    source = current
     lastBuffer = nil
-    do { try engine.start() } catch {
-      detachInput(discard: true)
-      throw error
-    }
-    // An engine may report isRunning without delivering any buffers.
+    current.start(
+      deliver: { [weak self] in
+        guard let self, self.running, self.source === current else { return }
+        let data = current.take()
+        guard !data.isEmpty else { return }
+        if self.lastBuffer == nil { self.onListening(true) }
+        self.recovery.receivedBuffer(at: .now)
+        self.lastBuffer = .now
+        self.receivedAudio = true
+        self.consume(data)
+      },
+      fail: { [weak self] reason in
+        guard let self, self.source === current else { return }
+        self.recover(reason)
+      })
+    // A session may report isRunning without delivering any buffers.
     watch = Task { [weak self] in
       let start = ContinuousClock.now
       while !Task.isCancelled {
         do { try await sleepMS(250) } catch { return }
-        guard let self, self.source === converter else { return }
+        guard let self, self.source === current else { return }
         if Self.stalled(start: start, lastBuffer: self.lastBuffer, now: .now) {
           self.recover("No audio from the microphone. Check Sound → Input.")
           return
@@ -153,15 +268,8 @@ final class LivePCM {
     now: ContinuousClock.Instant
   ) -> Bool {
     if let lastBuffer { return lastBuffer.duration(to: now) >= .seconds(1) }
-    return start.duration(to: now) >= .seconds(2)
-  }
-
-  @objc nonisolated private func configurationChanged(_ notification: Notification) {
-    guard let changed = notification.object as? AVAudioEngine else { return }
-    DispatchQueue.main.async { [weak self] in
-      guard let self, self.engine === changed, !changed.isRunning else { return }
-      self.recover("Microphone interrupted. Check your input.")
-    }
+    // Leave a Bluetooth headset time to enter call mode. Restarting makes it begin again.
+    return start.duration(to: now) >= .seconds(3)
   }
 
   private func recover(_ reason: String) {
@@ -173,8 +281,8 @@ final class LivePCM {
       },
       reconnect: { [weak self] in
         guard let self, self.running else { return }
-        self.engine = AVAudioEngine()
-        try self.attachInput()
+        self.microphone = Microphone()
+        self.attachInput()
       },
       failed: { [weak self] in self?.onFailure(reason) })
   }
@@ -239,29 +347,28 @@ final class LivePCM {
     if discard { session?.cancel() } else { emit() }
   }
 
-  // A short tap is not dictation. Release the tap and all audio, retaining only
-  // the paused engine for a possible second press.
-  func pauseAfterTap() -> AVAudioEngine? {
-    guard running, source != nil, engine.isRunning else {
+  // A short tap is not dictation. Drop its audio, but leave the microphone open for a possible
+  // second press. Closing it would switch a Bluetooth headset back and forth.
+  func detachAfterTap() -> Microphone? {
+    guard running, let source else {
       stop(discard: true)
       return nil
     }
     prepareToStop()
     running = false
     session?.cancel()
-    detachInput(discard: true, pause: true)
-    return engine
+    detachInput(discard: true, keepOpen: true)
+    return source
   }
 
-  private func detachInput(discard: Bool, pause: Bool = false) {
+  private func detachInput(discard: Bool, keepOpen: Bool = false) {
     watch?.cancel()
     watch = nil
     guard let source else { return }
     self.source = nil
-    NotificationCenter.default.removeObserver(self)
-    if pause { engine.pause() } else { engine.stop() }
-    engine.inputNode.removeTap(onBus: 0)
-    if !discard { consume(source.take(final: true)) }
+    let rest = source.detach()
+    if !keepOpen { source.stop() }
+    if !discard { consume(rest) }
   }
 }
 

@@ -93,7 +93,7 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800))
   buffer.frameLength = 4800
   for i in 0..<4800 { buffer.floatChannelData?[0][i] = sin(Float(i) * 0.05) }
-  let converter = try LivePCM(format)
+  let converter = LivePCM()
   var pcm = Data()
   for _ in 0..<10 { pcm.append(try #require(converter.convert(buffer))) }
   pcm.append(try #require(converter.convert(nil)))
@@ -205,8 +205,8 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
 
 @MainActor @Test func inputStallTracksBuffersRatherThanVoiceLevel() {
   let start = ContinuousClock.now
-  #expect(!LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .milliseconds(1900)))
-  #expect(LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .seconds(2)))
+  #expect(!LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .milliseconds(2900)))
+  #expect(LiveRecorder.stalled(start: start, lastBuffer: nil, now: start + .seconds(3)))
   let silentBuffer = start + .seconds(5)
   #expect(
     !LiveRecorder.stalled(
@@ -297,14 +297,68 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
   #expect(attempts == 3)
 }
 
-@Test func changingHeadsetFormatRequiresFreshConverter() throws {
-  let original = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
-  let headset = try #require(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
-  let buffer = try #require(AVAudioPCMBuffer(pcmFormat: headset, frameCapacity: 1600))
-  buffer.frameLength = 1600
-  buffer.floatChannelData?[0].update(repeating: 0, count: 1600)
-  #expect(try LivePCM(original).convert(buffer) == nil)
-  #expect(try LivePCM(headset).convert(buffer)?.count == 3200)
+private func sample(rate: Double, channels: AVAudioChannelCount) throws -> CMSampleBuffer {
+  let format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+  let frames = AVAudioFrameCount(rate / 10)
+  let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+  buffer.frameLength = frames
+  for channel in 0..<Int(channels) {
+    for i in 0..<Int(frames) {
+      buffer.floatChannelData?[channel][i] = 0.5 * sin(Float(i) * 2 * .pi * 440 / Float(rate))
+    }
+  }
+  var timing = CMSampleTimingInfo(
+    duration: CMTime(value: 1, timescale: Int32(rate)), presentationTimeStamp: .zero,
+    decodeTimeStamp: .invalid)
+  var result: CMSampleBuffer?
+  try #require(
+    CMSampleBufferCreate(
+      allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+      formatDescription: format.formatDescription, sampleCount: Int(frames), sampleTimingEntryCount: 1,
+      sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil,
+      sampleBufferOut: &result) == noErr)
+  let made = try #require(result)
+  try #require(
+    CMSampleBufferSetDataBufferFromAudioBufferList(
+      made, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
+      bufferList: buffer.audioBufferList) == noErr)
+  return made
+}
+
+@Test func headsetFormatChangeKeepsRecording() throws {
+  let converter = LivePCM()
+  var pcm = Data()
+  for (rate, channels) in [(44100.0, 2), (16000.0, 1), (48000.0, 1)] as [(Double, UInt32)] {
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+    let buffer = try #require(
+      AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(rate / 10)))
+    buffer.frameLength = buffer.frameCapacity
+    for channel in 0..<Int(channels) {
+      buffer.floatChannelData?[channel].update(repeating: 0.25, count: Int(buffer.frameLength))
+    }
+    pcm.append(try #require(converter.convert(buffer)))
+  }
+  pcm.append(try #require(converter.convert(nil)))
+  #expect(abs(pcm.count - 9600) <= 8)
+}
+
+@MainActor @Test func microphoneKeptOpenDropsAudioBetweenTaps() async throws {
+  let microphone = Microphone()
+  microphone.receive(try sample(rate: 16000, channels: 1))
+  #expect(microphone.take().isEmpty)
+  await confirmation(expectedCount: 2) { delivered in
+    microphone.attach(deliver: { delivered() }, fail: { _ in })
+    // The headset starts in music mode and switches to call mode while recording.
+    microphone.receive(try! sample(rate: 44100, channels: 2))
+    microphone.receive(try! sample(rate: 16000, channels: 1))
+    try? await sleepMS(50)
+  }
+  let pcm = microphone.detach()
+  #expect(abs(pcm.count - 6400) <= 8)
+  let peak = pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).map { abs(Int($0)) }.max() ?? 0 }
+  #expect((14000...20000).contains(peak))
+  microphone.receive(try sample(rate: 16000, channels: 1))
+  #expect(microphone.detach().isEmpty)
 }
 
 @MainActor @Test func transientSetupFailureSendsAudioOnlyOnSecondConnection() async {

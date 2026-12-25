@@ -16,7 +16,7 @@ Once setup is complete, Hark starts in the menu bar without opening a window or 
 
 ## Gemini Transcribe Live 1
 
-Live streams 16 kHz mono audio while you speak. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
+Live streams 16 kHz mono audio while you speak. It uses the built-in microphone even when a headset is connected, and falls back to the input in Sound settings when the lid is closed or the Mac has no microphone. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
 
 Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Enable **Retry Live failures automatically** to resend failed speech clips to standard Gemini once before delivery. This is off by default because additional requests can incur charges. Quota pauses, explicit rejections and cancellations skip recovery. History still offers manual retry.
 

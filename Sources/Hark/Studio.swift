@@ -16,14 +16,14 @@ import HarkCore
   let transcriber = GeminiSpeech()
   let meter = VoiceMeter()
   private var live: LiveRecorder?
-  private var pausedInput: AVAudioEngine?
+  private var openInput: Microphone?
   private var expireInput: Task<Void, Never>?
 
-  private func takeInput() -> AVAudioEngine? {
+  private func takeInput() -> Microphone? {
     expireInput?.cancel()
     expireInput = nil
-    defer { pausedInput = nil }
-    return pausedInput
+    defer { openInput = nil }
+    return openInput
   }
   private var inFlight: [UUID: [Part]] = [:]
   private let recorder = DictationRecorder()
@@ -89,7 +89,7 @@ import HarkCore
         if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
           let capture = LiveRecorder(
             key: key, continuous: next == .continuous,
-            engine: takeInput() ?? AVAudioEngine())
+            microphone: takeInput() ?? Microphone())
           capture.onListening = { [weak self] listening in
             if listening { self?.meter.start() } else { self?.meter.stop() }
           }
@@ -188,8 +188,8 @@ import HarkCore
     takeInput()?.stop()
     if all {
       live?.stop(discard: true)
-    } else if let engine = live?.pauseAfterTap() {
-      pausedInput = engine
+    } else if let microphone = live?.detachAfterTap() {
+      openInput = microphone
       expireInput = Task { [weak self] in
         do { try await sleepMS(600) } catch { return }
         self?.takeInput()?.stop()
