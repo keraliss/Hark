@@ -9,10 +9,13 @@ fi
 swift build -c release "$@"
 stage=$(mktemp -d .build/package.XXXXXXXX)
 app="$stage/Hark.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp .build/release/Hark "$app/Contents/MacOS/Hark"
+ditto .build/release/whisper.framework "$app/Contents/Frameworks/whisper.framework"
+install_name_tool -add_rpath @executable_path/../Frameworks "$app/Contents/MacOS/Hark"
 cp Support/Info.plist "$app/Contents/"
 cp Support/Hark.icns Support/LICENSE.* LICENSE NOTICES.md "$app/Contents/Resources/"
+codesign --force --sign "$identity" "$app/Contents/Frameworks/whisper.framework"
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 if [[ -e .build/Hark.app ]]; then mv .build/Hark.app "$stage/previous.app"; fi

@@ -38,7 +38,9 @@ import HarkCore
     let task: Task<(String?, String?, String), Never>
   }
   private var parts: [Part] = []
-  var ready: Bool { configured && mic == .authorized }
+  var ready: Bool {
+    (LocalModel.enabled ? LocalModel.shared.installed : configured) && mic == .authorized
+  }
   var active: Bool { mode != .idle }
   var busy: Bool { pending > 0 || tail != nil }
 
@@ -71,8 +73,16 @@ import HarkCore
   func begin(_ next: Mode) {
     guard !active else { return }
     if tail != nil { finishTail() }
-    guard !QuotaPause.shared.paused else { return notify(QuotaPause.message) }
-    guard configured else { return notify("Add your Gemini key in Hark settings.") }
+    guard !QuotaPause.shared.blocking else { return notify(QuotaPause.message) }
+    let local = LocalModel.enabled
+    if local {
+      guard LocalModel.shared.installed else {
+        return notify("Download the local model in Hark settings.")
+      }
+      WhisperEngine.shared.warm()
+    } else if !configured {
+      return notify("Add your Gemini key in Hark settings.")
+    }
     notice = ""
     mode = next
     token = UUID()
@@ -86,10 +96,14 @@ import HarkCore
         return notify("Allow microphone access in System Settings.")
       }
       do {
-        if GeminiLive.enabled, let key = GeminiSpeech.geminiKey {
+        let key = GeminiLive.enabled ? GeminiSpeech.geminiKey : nil
+        if local || key != nil {
           let capture = LiveRecorder(
-            key: key, continuous: next == .continuous,
-            microphone: takeInput() ?? Microphone())
+            continuous: next == .continuous, microphone: takeInput() ?? Microphone(),
+            session: { started in
+              if !local, let key { return GeminiLive(key: key, started: started) }
+              return LocalSession()
+            })
           capture.onListening = { [weak self] listening in
             if listening { self?.meter.start() } else { self?.meter.stop() }
           }
@@ -247,7 +261,7 @@ import HarkCore
               engine: result.2)
           }
         }
-        if QuotaPause.shared.paused { return notify(QuotaPause.message) }
+        if QuotaPause.shared.blocking { return notify(QuotaPause.message) }
         if results.count == 1, results[0].2 == GeminiLive.model, let reason = results[0].1 {
           return notify(reason + " See History.")
         }

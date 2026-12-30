@@ -201,22 +201,25 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
   private let recovery = InputRecovery()
   // The microphone delivering audio to this recording, if any.
   private var source: Microphone?
-  private var session: GeminiLive?
+  private var session: (any SpeechSession)?
   private var pcm = Data()
   private var voiced = 0.0
   private var quiet = 0.0
   private var elapsed = 0.0
   private var running = false
   private let started = Date()
-  private let key: String
+  private let makeSession: (Date) -> any SpeechSession
   var continuous: Bool
   var onLevel: (Float) -> Void = { _ in }
-  var onSegment: (DictationClip, GeminiLive) -> Void = { _, _ in }
+  var onSegment: (DictationClip, any SpeechSession) -> Void = { _, _ in }
   var onFailure: (String) -> Void = { _ in }
 
-  init(key: String, continuous: Bool, microphone: Microphone = Microphone()) {
+  init(
+    continuous: Bool, microphone: Microphone = Microphone(),
+    session: @escaping (Date) -> any SpeechSession
+  ) {
     self.microphone = microphone
-    self.key = key
+    makeSession = session
     self.continuous = continuous
   }
 
@@ -312,7 +315,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     if let session {
       session.append(data)
     } else if voiced >= 0.16 && (elapsed >= 0.35 || !running) {
-      session = GeminiLive(key: key, started: started)
+      session = makeSession(started)
       for offset in stride(from: 0, to: pcm.count, by: 3200) {
         session?.append(pcm.subdata(in: offset..<min(offset + 3200, pcm.count)))
       }

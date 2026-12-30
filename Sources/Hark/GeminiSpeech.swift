@@ -249,7 +249,7 @@ enum SpeechLanguage: String, CaseIterable, Sendable {
   }
 
   /// Lone digits or punctuation ("0", ".", "…") are what noise turns into.
-  static func junk(_ t: String) -> Bool {
+  nonisolated static func junk(_ t: String) -> Bool {
     let s = t.trimmingCharacters(in: .whitespacesAndNewlines)
     return s.isEmpty
       || (s.count <= 2 && !s.unicodeScalars.contains { CharacterSet.letters.contains($0) })

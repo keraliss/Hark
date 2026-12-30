@@ -77,6 +77,8 @@ struct Workspace: View {
   @State private var result = ""
   @State private var testing = false
   @AppStorage("speechLanguage") var language = SpeechLanguage.banglish.rawValue
+  @ObservedObject private var localModel = LocalModel.shared
+  @AppStorage("localTranscription") var local = true
   @AppStorage("liveTranscription") var live = GeminiLive.enabled
   @AppStorage("retryLiveAutomatically") var retryLive = false
   @AppStorage("earlyDictation") var early = true
@@ -120,10 +122,10 @@ struct Workspace: View {
           page = .settings
         } label: {
           HStack {
-            Circle().fill(!quota.paused && studio.ready ? Color.sea : .orange).frame(
+            Circle().fill(!quota.blocking && studio.ready ? Color.sea : .orange).frame(
               width: 7, height: 7)
             Text(
-              quota.paused ? "Dictation paused" : studio.ready ? "Ready to dictate" : "Finish setup"
+              quota.blocking ? "Dictation paused" : studio.ready ? "Ready to dictate" : "Finish setup"
             ).font(
               .system(size: 12, weight: .medium))
           }.padding(10)
@@ -197,7 +199,9 @@ struct Workspace: View {
           studio.ready
             ? (studio.access.autoPaste ? "Speak naturally in any text field."
               : "Stop dictation, then press ⌘V to paste.")
-            : "Connect Gemini and allow microphone access."
+            : local
+              ? "Download the local model and allow microphone access."
+              : "Connect Gemini and allow microphone access."
         )
         .foregroundStyle(.white.opacity(0.66)).lineSpacing(3)
         Button {
@@ -220,8 +224,8 @@ struct Workspace: View {
   }
 
   @ViewBuilder var home: some View {
-    if !quota.paused { startCard }
-    if live { LiveUsageMeter() }
+    if !quota.blocking { startCard }
+    if live && !local { LiveUsageMeter() }
     if studio.access.shortcuts {
       HStack(spacing: 18) {
         hint("Hold", studio.access.autoPaste ? "Release to type" : "Release to copy", "mic")
@@ -305,7 +309,7 @@ struct Workspace: View {
               errors[entry.id] = await studio.retryDictation(entry)
               retrying = nil
             }
-          }.foregroundStyle(Color.sea).disabled(quota.paused || retrying != nil)
+          }.foregroundStyle(Color.sea).disabled(quota.blocking || retrying != nil)
         } else {
           if !entry.pasted { Text("Not pasted").foregroundStyle(.orange) }
           Spacer()
@@ -336,7 +340,7 @@ struct Workspace: View {
 
   @ViewBuilder var dictionary: some View {
     Text(
-      "Help Gemini spell names, places and technical terms. Hints are sent with your dictations."
+      "Help Hark spell names, places and technical terms. Hints go to Gemini only when you use it."
     ).foregroundStyle(.secondary)
     HStack {
       TextField("Add a word or phrase", text: $draft).textFieldStyle(.plain).onSubmit(add)
@@ -426,6 +430,55 @@ struct Workspace: View {
       Text("Automatic paste requires broad control of your Mac. Hark checks focus, saves and restores clipboard contents when possible, and sends ⌘V. Leave this off to paste manually.")
         .font(.caption).foregroundStyle(.secondary)
     }.surface()
+    LocalModelSettings(enabled: $local, locked: studio.active || studio.busy)
+    if !local { gemini }
+    VStack(alignment: .leading, spacing: 16) {
+      Picker("Shortcut", selection: $studio.key) {
+        ForEach(DictationKey.allCases, id: \.self) { Text($0.title).tag($0) }
+      }.disabled(studio.active)
+      if studio.key.conflictsWithDictation {
+        Label(
+          "macOS also uses double-Fn for Dictation. In System Settings → Keyboard, set the Globe key to Do Nothing and choose a different Dictation shortcut.",
+          systemImage: "exclamationmark.triangle"
+        ).font(.callout).foregroundStyle(.orange)
+      }
+      Picker("Language", selection: $language) {
+        ForEach(SpeechLanguage.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+      }
+      if !local { geminiOptions }
+    }.toggleStyle(.switch).surface()
+  }
+  @ViewBuilder var geminiOptions: some View {
+    Divider()
+    Toggle("Gemini Transcribe Live 1", isOn: $live).disabled(studio.active || studio.busy)
+    if live {
+      Toggle("Retry Live failures automatically", isOn: $retryLive)
+        .disabled(studio.active || studio.busy)
+      Text(
+        "Live streams audio to Google. Automatic retry resends a failed speech clip once to standard Gemini and delivers the result normally. This uses extra quota and may incur charges."
+      ).font(.callout).foregroundStyle(.secondary)
+    } else {
+      HStack {
+        Text("Transcribe during pauses")
+        Spacer()
+        Toggle("Transcribe during pauses", isOn: $early).labelsHidden()
+      }
+      Text("Send sections before you release the key. This may use more Gemini requests.").font(
+        .callout
+      ).foregroundStyle(.secondary)
+      HStack {
+        Text("Try Flash-Lite first")
+        Spacer()
+        Toggle("Try Flash-Lite first", isOn: $fast).labelsHidden()
+      }
+      Text("Can be faster, but may change spelling in mixed Bengali and English.").font(.callout)
+        .foregroundStyle(.secondary)
+      TextField("Custom model (optional)", text: $model)
+        .textFieldStyle(.plain).padding(10).background(
+          .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
+    }
+  }
+  var gemini: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
         Text("Gemini").font(.headline)
@@ -464,48 +517,6 @@ struct Workspace: View {
       }
       if !result.isEmpty { Text(result).font(.caption).textSelection(.enabled) }
     }.surface()
-    VStack(alignment: .leading, spacing: 16) {
-      Picker("Shortcut", selection: $studio.key) {
-        ForEach(DictationKey.allCases, id: \.self) { Text($0.title).tag($0) }
-      }.disabled(studio.active)
-      if studio.key.conflictsWithDictation {
-        Label(
-          "macOS also uses double-Fn for Dictation. In System Settings → Keyboard, set the Globe key to Do Nothing and choose a different Dictation shortcut.",
-          systemImage: "exclamationmark.triangle"
-        ).font(.callout).foregroundStyle(.orange)
-      }
-      Picker("Language", selection: $language) {
-        ForEach(SpeechLanguage.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
-      }
-      Divider()
-      Toggle("Gemini Transcribe Live 1", isOn: $live).disabled(studio.active || studio.busy)
-      if live {
-        Toggle("Retry Live failures automatically", isOn: $retryLive)
-          .disabled(studio.active || studio.busy)
-        Text(
-          "Live streams audio to Google. Automatic retry resends a failed speech clip once to standard Gemini and delivers the result normally. This uses extra quota and may incur charges."
-        ).font(.callout).foregroundStyle(.secondary)
-      } else {
-        HStack {
-          Text("Transcribe during pauses")
-          Spacer()
-          Toggle("Transcribe during pauses", isOn: $early).labelsHidden()
-        }
-        Text("Send sections before you release the key. This may use more Gemini requests.").font(
-          .callout
-        ).foregroundStyle(.secondary)
-        HStack {
-          Text("Try Flash-Lite first")
-          Spacer()
-          Toggle("Try Flash-Lite first", isOn: $fast).labelsHidden()
-        }
-        Text("Can be faster, but may change spelling in mixed Bengali and English.").font(.callout)
-          .foregroundStyle(.secondary)
-        TextField("Custom model (optional)", text: $model)
-          .textFieldStyle(.plain).padding(10).background(
-            .black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
-      }
-    }.toggleStyle(.switch).surface()
   }
   func privacy(_ pane: String) {
     NSWorkspace.shared.open(
