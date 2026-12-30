@@ -103,7 +103,7 @@ import SwiftUI
     QuotaPause.shared.$paused.dropFirst().receive(on: DispatchQueue.main).sink {
       [weak self] paused in
       guard let self else { return }
-      if paused {
+      if paused && !LocalModel.enabled {
         self.studio.pauseForQuota()
         self.open()
       } else {
@@ -112,7 +112,7 @@ import SwiftUI
     }.store(in: &bag)
     check()
     place()
-    if !studio.ready || QuotaPause.shared.paused { open() }
+    if !studio.ready || QuotaPause.shared.blocking { open() }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -124,7 +124,10 @@ import SwiftUI
     open()
     return true
   }
-  func applicationWillTerminate(_ notification: Notification) { studio.cancel() }
+  func applicationWillTerminate(_ notification: Notification) {
+    studio.cancel()
+    WhisperEngine.shared.unload()
+  }
   @objc func open() {
     NSApp.unhide(nil)
     NSApp.activate()
@@ -132,7 +135,7 @@ import SwiftUI
     window.makeKeyAndOrderFront(nil)
   }
   @objc func toggle() {
-    if QuotaPause.shared.paused {
+    if QuotaPause.shared.blocking {
       open()
       return
     }
@@ -142,7 +145,7 @@ import SwiftUI
     icon.button?.image = NSImage(
       systemSymbolName: studio.active ? "mic.fill" : "waveform", accessibilityDescription: "Hark")
     icon.menu?.item(at: 1)?.title =
-      QuotaPause.shared.paused
+      QuotaPause.shared.blocking
       ? "Review Google limits…" : studio.active ? "Stop dictation" : "Start dictation"
     guard
       let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })

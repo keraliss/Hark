@@ -7,6 +7,8 @@ import SwiftUI
   private let defaults: UserDefaults
   private let key = "googleQuotaPaused"
   @Published private(set) var paused: Bool
+  /// Google limits do not affect transcription on this Mac.
+  var blocking: Bool { paused && !LocalModel.enabled }
 
   init(defaults: UserDefaults) {
     self.defaults = defaults
@@ -37,8 +39,9 @@ import SwiftUI
 struct QuotaWarning: View {
   @ObservedObject private var quota = QuotaPause.shared
   @State private var confirm = false
+  @AppStorage("localTranscription") private var local = true
   var body: some View {
-    if quota.paused {
+    if quota.paused && !local {
       VStack(alignment: .leading, spacing: 10) {
         Label("Google limit or billing issue · Dictation paused", systemImage: "pause.circle.fill")
           .foregroundStyle(.orange).font(.headline)

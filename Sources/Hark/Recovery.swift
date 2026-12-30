@@ -23,7 +23,15 @@ extension Studio {
     if let samples, samples.count > 3200 {
       let ranges = await Task.detached { RetryAudio.ranges(samples) }.value
       for range in ranges {
-        guard let text = await transcriber.hear(Array(samples[range])) else {
+        let text: String
+        if LocalModel.enabled {
+          do {
+            text = try await WhisperEngine.shared.transcribe(
+              Array(samples[range]), language: .saved, dictionary: GeminiSpeech.vocabulary)
+          } catch { return error.localizedDescription }
+        } else if let words = await transcriber.hear(Array(samples[range])) {
+          text = words
+        } else {
           return transcriber.lastError ?? "Could not transcribe the recording."
         }
         guard !text.isEmpty else {
@@ -31,6 +39,8 @@ extension Studio {
         }
         texts.append(text)
       }
+    } else if LocalModel.enabled {
+      return "Cannot read the saved audio."
     } else {
       guard let data = try? Data(contentsOf: url), !data.isEmpty else {
         return "Cannot read the saved audio."

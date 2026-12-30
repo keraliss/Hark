@@ -11,5 +11,5 @@
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIconFile</key><string>Hark</string>
-  <key>NSMicrophoneUsageDescription</key><string>Hark captures speech for dictation and sends it to Google Gemini for transcription.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Hark captures speech for dictation. It is transcribed on this Mac, or by Google Gemini if you choose it in Settings.</string>
 </dict></plist>

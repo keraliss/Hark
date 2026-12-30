@@ -10,13 +10,19 @@ With the Swift 6.2 or newer toolchain installed, run these commands from this di
 * Run `Support/build-app` to create `.build/Hark.app`.
 * Run `Support/Install-Hark.command` to build, replace the installed Hark in Applications and open it. Finish any pending dictation first. An existing Hark is backed up in .build. Set HARK_SIGN_IDENTITY to a local signing identity to keep permissions stable across builds.
 
-In Settings, save a Google AI Studio key and grant microphone access. The floating mic and menu bar work without Accessibility. Each completed segment replaces the clipboard with the accumulated transcript. Paste once with ⌘V after stopping. macOS may ask for permissions again after a rebuild. This version shares its bundle identifier, history and key with the previous Hark. Quit it before running this app.
+In Settings, download the local model (190 MB) and grant microphone access. To use Gemini instead, turn off **Transcribe on this Mac** and save a Google AI Studio key. The floating mic and menu bar work without Accessibility. Each completed segment replaces the clipboard with the accumulated transcript. Paste once with ⌘V after stopping. macOS may ask for permissions again after a rebuild. This version shares its bundle identifier, history and key with the previous Hark. Quit it before running this app.
 
 Once setup is complete, Hark starts in the menu bar without opening a window or showing a Dock icon. Closing the window keeps the floating microphone and dictation shortcuts available. Click the waveform (microphone while recording) in the menu bar to open Hark, start or stop dictation, or choose **Quit Hark** to exit.
 
+## Local transcription
+
+Hark transcribes on this Mac by default with Whisper small through [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It needs no key or network after the download, uses about 550 MB of memory while loaded, and unloads after five idle minutes. A failed clip stays in History and is never sent to Google. English works well. The stock model often writes Bengali in the wrong script, so use Gemini for Bengali until a fine-tuned model is available.
+
+Run `HARK_TEST_AUDIO=a.wav:b.wav swift test --filter localModel` to print transcripts, timing and memory for 16 kHz mono WAV files.
+
 ## Gemini Transcribe Live 1
 
-Live streams 16 kHz mono audio while you speak. It uses the built-in microphone even when a headset is connected, and falls back to the input in Sound settings when the lid is closed or the Mac has no microphone. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
+Live streams 16 kHz mono audio while you speak. It uses the built-in microphone even when a headset is connected, and falls back to the input in Sound settings when the lid is closed or the Mac has no microphone. In Settings, enable **Gemini Transcribe Live 1** and click **Test** to check the connection without sending audio. With local transcription off, Live is the default unless you previously disabled early transcription, chose Flash-Lite first or set a custom model. Turn Live off to compare the previous engine.
 
 Bengali + English hints both languages. Auto-detect leaves language selection to Google. Live uses verbatim transcription, so fillers may remain. Hold the shortcut for a single paste or use continuous mode for insertion at pauses. Long recordings start a new session after nine minutes. Failed segments stay in History as WAV files. Enable **Retry Live failures automatically** to resend failed speech clips to standard Gemini once before delivery. This is off by default because additional requests can incur charges. Quota pauses, explicit rejections and cancellations skip recovery. History still offers manual retry.
 
@@ -38,7 +44,7 @@ When Google reports a rate limit, exhausted quota or billing issue, Hark pauses 
 
 ## Data
 
-Google Gemini receives dictation audio, language instructions and spelling hints. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
+With local transcription, audio, transcripts and spelling hints stay on this Mac. With Gemini, Google receives dictation audio, language instructions and spelling hints. When pause transcription is enabled, sections can be sent before release. Each section, fallback or retry can count toward quota. Cancellation cannot retract an upload. Flash-Lite is optional.
 
 The key, history of 100 entries and failed recordings are stored in ~/Library/Application Support/Hark. Manual copy replaces the clipboard without reading it. Automatic paste temporarily reads existing clipboard contents to restore them when possible. Text stays on the clipboard if Hark cannot identify a text field. Removing failed entries deletes the associated audio. See LICENSE and NOTICES.md for attribution.
 
